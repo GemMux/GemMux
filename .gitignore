@@ -15,10 +15,10 @@ data/
 plugins/*.wasm
 
 # Build artifacts
-bin/
-dist/
-gemmux
-gemmux-desktop
+/bin/
+/dist/
+/gemmux
+/gemmux-desktop
 
 # Frontend
 web/node_modules/
