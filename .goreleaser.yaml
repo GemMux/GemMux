@@ -1,0 +1,56 @@
+version: 2
+
+project_name: gemmux
+
+before:
+  hooks:
+    - sh -c "cd web && bun install && bun run build"
+
+builds:
+  - id: gemmux
+    main: ./cmd/gemmux
+    binary: gemmux
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - README.md
+      - config.example.yaml
+
+checksum:
+  name_template: "checksums.txt"
+
+brews:
+  - name: gemmux
+    repository:
+      owner: GemMux
+      name: homebrew-tap
+    homepage: "https://github.com/GemMux/GemMux"
+    description: "Unified multi-protocol, bill-shock-proof gateway for Google AI Studio and Vertex AI"
+    license: "Apache-2.0"
+    install: |
+      bin.install "gemmux"
+    service: |
+      run [opt_bin/"gemmux", "--config", etc/"gemmux/config.yaml"]
+      keep_alive true
+      working_dir var/"gemmux"
+      log_path var/"log/gemmux.log"
+      error_log_path var/"log/gemmux.error.log"

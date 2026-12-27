@@ -1,0 +1,92 @@
+//go:build cpa_translator
+
+// Drop-in adapter activating github.com/gemmux/cpa-translator once forked and
+// pruned via ./scripts/prune-cpa-translator.sh.
+//
+// Build with: go build -tags cpa_translator ./cmd/gemmux
+package translator
+
+import (
+	"context"
+	"fmt"
+
+	cpatranslator "github.com/gemmux/cpa-translator/sdk/translator"
+	_ "github.com/gemmux/cpa-translator/sdk/translator/builtin"
+
+	"github.com/gemmux/gemmux/sdk/vertexnorm"
+)
+
+type cpaEngine struct {
+	resolver IDResolver
+	caps     ModelCapabilityLookup
+}
+
+func newEngine(resolver IDResolver, caps ModelCapabilityLookup) Engine {
+	return &cpaEngine{resolver: resolver, caps: caps}
+}
+
+func mapFormat(p vertexnorm.Protocol) cpatranslator.Format {
+	switch p {
+	case vertexnorm.ProtocolAnthropic:
+		return cpatranslator.FormatClaude
+	case vertexnorm.ProtocolOpenAI:
+		return cpatranslator.FormatOpenAI
+	case vertexnorm.ProtocolOpenAIResponses:
+		return cpatranslator.FormatOpenAIResponse
+	case vertexnorm.ProtocolInteractions:
+		return cpatranslator.FormatInteractions
+	default:
+		return cpatranslator.FormatGemini
+	}
+}
+
+func (c *cpaEngine) TranslateRequest(_ context.Context, from, to vertexnorm.Protocol, upstreamModel string, rawReq []byte, stream bool) ([]byte, error) {
+	if from == to {
+		return rawReq, nil
+	}
+	out := cpatranslator.TranslateRequestByFormatName(mapFormat(from), mapFormat(to), upstreamModel, rawReq, stream)
+	if len(out) == 0 {
+		return nil, fmt.Errorf("cpa-translator returned empty payload for %s -> %s", from, to)
+	}
+	return out, nil
+}
+
+func (c *cpaEngine) TranslateNonStreamResponse(ctx context.Context, from, to vertexnorm.Protocol, _, upstreamModel string, rawReq, translatedReq, upstreamResp []byte) ([]byte, error) {
+	if from == to {
+		return upstreamResp, nil
+	}
+	var param any
+	out := cpatranslator.TranslateNonStreamByFormatName(ctx, mapFormat(to), mapFormat(from), upstreamModel, rawReq, translatedReq, upstreamResp, &param)
+	return []byte(out), nil
+}
+
+func (c *cpaEngine) NewStreamTranslator(from, to vertexnorm.Protocol, _, upstreamModel string, rawReq, translatedReq []byte) StreamTranslator {
+	return &cpaStreamTranslator{
+		from:          mapFormat(to),
+		to:            mapFormat(from),
+		upstreamModel: upstreamModel,
+		rawReq:        rawReq,
+		translatedReq: translatedReq,
+	}
+}
+
+type cpaStreamTranslator struct {
+	from, to      cpatranslator.Format
+	upstreamModel string
+	rawReq        []byte
+	translatedReq []byte
+	param         any
+}
+
+func (s *cpaStreamTranslator) TranslateChunk(upstreamData []byte) ([][]byte, error) {
+	chunks := cpatranslator.TranslateStreamByFormatName(context.Background(), s.from, s.to, s.upstreamModel, s.rawReq, s.translatedReq, upstreamData, &s.param)
+	out := make([][]byte, 0, len(chunks))
+	for _, c := range chunks {
+		out = append(out, []byte(c))
+	}
+	return out, nil
+}
+
+func (s *cpaStreamTranslator) Flush() ([][]byte, error) {
+	return nil, nil
+}

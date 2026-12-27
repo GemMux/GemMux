@@ -1,0 +1,608 @@
+// Package config manages GemMux's declarative config.yaml lifecycle including
+// lock-free atomic reads, fsnotify live reloading, and crash-safe atomic saves
+// triggered from the Admin API / WebUI.
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"gopkg.in/yaml.v3"
+)
+
+// Config is the root configuration persisted in config.yaml.
+type Config struct {
+	Server    ServerConfig    `yaml:"server" json:"server"`
+	Files     FilesConfig     `yaml:"files,omitempty" json:"files,omitempty"`
+	Live      LiveConfig      `yaml:"live,omitempty" json:"live,omitempty"`
+	Upstreams UpstreamsConfig `yaml:"upstreams" json:"upstreams"`
+	Models    []ModelConfig   `yaml:"models" json:"models"`
+	Tokens    []ClientToken   `yaml:"tokens" json:"tokens"`
+	Overrides OverrideRules   `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+}
+
+// FilesConfig controls local Store-and-Forward staging, security caps, and GCS GC.
+type FilesConfig struct {
+	TempDir            string `yaml:"temp_dir,omitempty" json:"temp_dir,omitempty"`                         // default: ./data/files
+	MaxLocalBytes      int64  `yaml:"max_local_bytes,omitempty" json:"max_local_bytes,omitempty"`           // default: 20 GiB
+	MaxFileBytes       int64  `yaml:"max_file_bytes,omitempty" json:"max_file_bytes,omitempty"`             // default: 2 GiB
+	MaxPDFBytes        int64  `yaml:"max_pdf_bytes,omitempty" json:"max_pdf_bytes,omitempty"`               // default: 50 MiB
+	GCSMaxActiveBytes  int64  `yaml:"gcs_max_active_bytes,omitempty" json:"gcs_max_active_bytes,omitempty"` // default: 50 GiB
+	RetentionHours     int    `yaml:"retention_hours,omitempty" json:"retention_hours,omitempty"`           // default: 48
+	UploadIdleMin      int    `yaml:"upload_idle_min,omitempty" json:"upload_idle_min,omitempty"`           // default: 30
+	GCSPrefix          string `yaml:"gcs_prefix,omitempty" json:"gcs_prefix,omitempty"`                     // default: gemmux-tmp/
+}
+
+// LiveConfig controls bidirectional Live Interactions / Bidi WS & WebRTC governance.
+type LiveConfig struct {
+	MaxSessionMinutes  int  `yaml:"max_session_minutes,omitempty" json:"max_session_minutes,omitempty"`   // default: 30
+	SilenceTimeoutSec  int  `yaml:"silence_timeout_sec,omitempty" json:"silence_timeout_sec,omitempty"`   // default: 90
+	BillingPulseSec    int  `yaml:"billing_pulse_sec,omitempty" json:"billing_pulse_sec,omitempty"`       // default: 15
+	AllowWebRTCDirect  *bool `yaml:"allow_webrtc_direct,omitempty" json:"allow_webrtc_direct,omitempty"`  // default: true on non-proxied channels
+}
+
+// ServerConfig holds gateway listener, admin auth, and storage settings.
+type ServerConfig struct {
+	Listen          string `yaml:"listen" json:"listen"`
+	AdminSecret     string `yaml:"admin_secret" json:"admin_secret"`
+	SQLitePath      string `yaml:"sqlite_path" json:"sqlite_path"`
+	PriceSyncURL    string `yaml:"price_sync_url,omitempty" json:"price_sync_url,omitempty"`
+	RequestMaxBytes int64  `yaml:"request_max_bytes,omitempty" json:"request_max_bytes,omitempty"`
+}
+
+// UpstreamsConfig groups official Google AI Studio and Vertex AI channels.
+type UpstreamsConfig struct {
+	AIStudio []AIStudioChannel `yaml:"aistudio" json:"aistudio"`
+	Vertex   []VertexChannel   `yaml:"vertex" json:"vertex"`
+}
+
+// AIStudioChannel configures a Google AI Studio API key pool.
+// Supports both custom base_url (for reverse proxies in restricted networks)
+// and SOCKS5/HTTP(S) proxy_url.
+type AIStudioChannel struct {
+	ID        string           `yaml:"id" json:"id"`
+	Name      string           `yaml:"name" json:"name"`
+	Enabled   bool             `yaml:"enabled" json:"enabled"`
+	Priority  int              `yaml:"priority" json:"priority"` // Lower = preferred (0=Free, 1=Paid)
+	Weight    int              `yaml:"weight" json:"weight"`
+	BaseURL   string           `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	ProxyURL  string           `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
+	Keys      []AIStudioKey    `yaml:"keys" json:"keys"`
+	Models    []string         `yaml:"models,omitempty" json:"models,omitempty"`
+	Budget    BudgetConfig     `yaml:"budget,omitempty" json:"budget,omitempty"`
+	Overrides OverrideRules    `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+}
+
+// AIStudioKey represents one API key inside an AI Studio channel pool.
+type AIStudioKey struct {
+	ID        string `yaml:"id" json:"id"`
+	APIKey    string `yaml:"api_key" json:"api_key"`
+	ProjectID string `yaml:"project_id,omitempty" json:"project_id,omitempty"`
+	Tier      string `yaml:"tier,omitempty" json:"tier,omitempty"` // free | paid
+	Enabled   bool   `yaml:"enabled" json:"enabled"`
+}
+
+// VertexChannel configures a Google Cloud Vertex AI upstream.
+// Intentionally does NOT allow base_url overrides (uses official regional googleapis.com endpoints)
+// and supports unified SOCKS5/HTTP(S) proxy_url for inference, OAuth2 token exchange, and GCS.
+type VertexChannel struct {
+	ID              string        `yaml:"id" json:"id"`
+	Name            string        `yaml:"name" json:"name"`
+	Enabled         bool          `yaml:"enabled" json:"enabled"`
+	Priority        int           `yaml:"priority" json:"priority"` // Typically >= 2
+	Weight          int           `yaml:"weight" json:"weight"`
+	ProjectID       string        `yaml:"project_id" json:"project_id"`
+	DefaultLocation string        `yaml:"default_location,omitempty" json:"default_location,omitempty"` // default: global
+	GCSBucket       string        `yaml:"gcs_bucket,omitempty" json:"gcs_bucket,omitempty"`
+	ProxyURL        string        `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
+	AuthType        string        `yaml:"auth_type" json:"auth_type"` // service_account | adc | express
+	CredentialsFile string        `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
+	CredentialsJSON string        `yaml:"credentials_json,omitempty" json:"credentials_json,omitempty"`
+	ExpressAPIKey   string        `yaml:"express_api_key,omitempty" json:"express_api_key,omitempty"`
+	Models          []string      `yaml:"models,omitempty" json:"models,omitempty"`
+	Budget          BudgetConfig  `yaml:"budget,omitempty" json:"budget,omitempty"`
+	Overrides       OverrideRules `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+}
+
+// BudgetConfig defines hard spend caps, concurrency caps, and alert webhooks.
+type BudgetConfig struct {
+	DailyUSD         float64         `yaml:"daily_usd,omitempty" json:"daily_usd,omitempty"`
+	MonthlyUSD       float64         `yaml:"monthly_usd,omitempty" json:"monthly_usd,omitempty"`
+	TotalUSD         float64         `yaml:"total_usd,omitempty" json:"total_usd,omitempty"`
+	MaxConcurrency   int64           `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
+	MaxBGConcurrency int64           `yaml:"max_bg_concurrency,omitempty" json:"max_bg_concurrency,omitempty"`
+	Webhooks         []WebhookTarget `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
+}
+
+// WebhookTarget configures budget threshold alerts (50% / 80% / 100%).
+type WebhookTarget struct {
+	URL        string `yaml:"url" json:"url"`
+	Format     string `yaml:"format,omitempty" json:"format,omitempty"` // generic | feishu | telegram | slack
+	Thresholds []int  `yaml:"thresholds,omitempty" json:"thresholds,omitempty"`
+}
+
+// ModelConfig defines an explicitly onboarded model in GemMux's allowlist.
+// Models not present with enabled=true cannot be invoked by clients.
+type ModelConfig struct {
+	ID                   string           `yaml:"id" json:"id"`                                         // Downstream exposed name / alias
+	UpstreamModel        string           `yaml:"upstream_model" json:"upstream_model"`                 // Canonical Google model name
+	Enabled              bool             `yaml:"enabled" json:"enabled"`
+	Backends             []string         `yaml:"backends,omitempty" json:"backends,omitempty"`         // Optional filter: ["aistudio","vertex"]
+	DepositUSD           *float64         `yaml:"deposit_usd,omitempty" json:"deposit_usd,omitempty"`   // Fixed per-concurrency deposit override
+	SupportsInteractions *bool            `yaml:"supports_interactions,omitempty" json:"supports_interactions,omitempty"`
+	SupportsOpenAICompat *bool            `yaml:"supports_openai_compat,omitempty" json:"supports_openai_compat,omitempty"`
+	Pricing              *PricingOverride `yaml:"pricing,omitempty" json:"pricing,omitempty"`
+}
+
+// PricingOverride allows custom per-1M USD prices for any onboarded model.
+type PricingOverride struct {
+	InputPer1M      float64 `yaml:"input_per_1m,omitempty" json:"input_per_1m,omitempty"`
+	OutputPer1M     float64 `yaml:"output_per_1m,omitempty" json:"output_per_1m,omitempty"`
+	AudioInputPer1M float64 `yaml:"audio_input_per_1m,omitempty" json:"audio_input_per_1m,omitempty"`
+	CacheReadMult   float64 `yaml:"cache_read_mult,omitempty" json:"cache_read_mult,omitempty"`
+	CacheWriteMult  float64 `yaml:"cache_write_mult,omitempty" json:"cache_write_mult,omitempty"`
+	FlexMult        float64 `yaml:"flex_mult,omitempty" json:"flex_mult,omitempty"`
+	PriorityMult    float64 `yaml:"priority_mult,omitempty" json:"priority_mult,omitempty"`
+}
+
+// ClientToken represents a downstream issued API key with scoped permissions.
+type ClientToken struct {
+	ID            string        `yaml:"id" json:"id"`
+	Name          string        `yaml:"name" json:"name"`
+	Key           string        `yaml:"key" json:"key"`
+	Enabled       bool          `yaml:"enabled" json:"enabled"`
+	AllowedModels []string      `yaml:"allowed_models,omitempty" json:"allowed_models,omitempty"` // empty = all enabled models
+	Budget        BudgetConfig  `yaml:"budget,omitempty" json:"budget,omitempty"`
+	Overrides     OverrideRules `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+}
+
+// OverrideRules configures JSONPath / dot-path parameter governance.
+type OverrideRules struct {
+	ForceSet   map[string]any `yaml:"force_set,omitempty" json:"force_set,omitempty"`
+	DefaultSet map[string]any `yaml:"default_set,omitempty" json:"default_set,omitempty"`
+	StripPaths []string       `yaml:"strip_paths,omitempty" json:"strip_paths,omitempty"`
+}
+
+// IsEmpty returns true when no parameter override rules are configured.
+func (o OverrideRules) IsEmpty() bool {
+	return len(o.ForceSet) == 0 && len(o.DefaultSet) == 0 && len(o.StripPaths) == 0
+}
+
+// DefaultConfig returns a minimal ready-to-run starter configuration.
+func DefaultConfig() *Config {
+	return &Config{
+		Server: ServerConfig{
+			Listen:          ":8080",
+			AdminSecret:     "gemmux-change-me",
+			SQLitePath:      "./data/gemmux.db",
+			RequestMaxBytes: 100 << 20, // 100 MiB
+		},
+		Models: []ModelConfig{
+			{ID: "gemini-4-neon", UpstreamModel: "gemini-4-neon", Enabled: true},
+			{ID: "gemini-4-hydrogen", UpstreamModel: "gemini-4-hydrogen", Enabled: true},
+			{ID: "gemini-4-carbon", UpstreamModel: "gemini-4-carbon", Enabled: true},
+			{ID: "gemini-helium", UpstreamModel: "gemini-helium", Enabled: true},
+			{ID: "gemini-3.8-flash", UpstreamModel: "gemini-3.8-flash", Enabled: true},
+			{ID: "gemini-transcribe-1", UpstreamModel: "gemini-transcribe-1", Enabled: true},
+			{ID: "deep-research-preview-04-2026", UpstreamModel: "deep-research-preview-04-2026", Enabled: true},
+			{ID: "claude-sonnet-4-5", UpstreamModel: "gemini-4-neon", Enabled: true},
+			{ID: "gpt-4o", UpstreamModel: "gemini-4-neon", Enabled: true},
+		},
+		Tokens: []ClientToken{
+			{
+				ID:      "default-local",
+				Name:    "Local Dev Token",
+				Key:     "gm-sk-local-dev",
+				Enabled: true,
+			},
+		},
+	}
+}
+
+// ApplyDefaults fills missing optional fields and normalizes values.
+func (c *Config) ApplyDefaults() {
+	if strings.TrimSpace(c.Server.Listen) == "" {
+		c.Server.Listen = ":8080"
+	}
+	if strings.TrimSpace(c.Server.SQLitePath) == "" {
+		c.Server.SQLitePath = "./data/gemmux.db"
+	}
+	if c.Server.RequestMaxBytes <= 0 {
+		c.Server.RequestMaxBytes = 100 << 20
+	}
+	if strings.TrimSpace(c.Files.TempDir) == "" {
+		c.Files.TempDir = "./data/files"
+	}
+	if c.Files.MaxLocalBytes <= 0 {
+		c.Files.MaxLocalBytes = 20 << 30 // 20 GiB
+	}
+	if c.Files.MaxFileBytes <= 0 {
+		c.Files.MaxFileBytes = 2 << 30 // 2 GiB
+	}
+	if c.Files.MaxPDFBytes <= 0 {
+		c.Files.MaxPDFBytes = 50 << 20 // 50 MiB
+	}
+	if c.Files.GCSMaxActiveBytes <= 0 {
+		c.Files.GCSMaxActiveBytes = 50 << 30 // 50 GiB
+	}
+	if c.Files.RetentionHours <= 0 {
+		c.Files.RetentionHours = 48
+	}
+	if c.Files.UploadIdleMin <= 0 {
+		c.Files.UploadIdleMin = 30
+	}
+	if strings.TrimSpace(c.Files.GCSPrefix) == "" {
+		c.Files.GCSPrefix = "gemmux-tmp/"
+	}
+	if !strings.HasSuffix(c.Files.GCSPrefix, "/") {
+		c.Files.GCSPrefix += "/"
+	}
+	if c.Live.MaxSessionMinutes <= 0 {
+		c.Live.MaxSessionMinutes = 30
+	}
+	if c.Live.SilenceTimeoutSec <= 0 {
+		c.Live.SilenceTimeoutSec = 90
+	}
+	if c.Live.BillingPulseSec <= 0 {
+		c.Live.BillingPulseSec = 15
+	}
+	for i := range c.Upstreams.AIStudio {
+		ch := &c.Upstreams.AIStudio[i]
+		if strings.TrimSpace(ch.BaseURL) == "" {
+			ch.BaseURL = "https://generativelanguage.googleapis.com"
+		}
+		ch.BaseURL = strings.TrimRight(ch.BaseURL, "/")
+		if ch.Weight <= 0 {
+			ch.Weight = 1
+		}
+		for j := range ch.Keys {
+			if strings.TrimSpace(ch.Keys[j].ID) == "" {
+				ch.Keys[j].ID = fmt.Sprintf("%s-k%d", ch.ID, j+1)
+			}
+			if strings.TrimSpace(ch.Keys[j].ProjectID) == "" {
+				ch.Keys[j].ProjectID = ch.Keys[j].ID
+			}
+			if strings.TrimSpace(ch.Keys[j].Tier) == "" {
+				if ch.Priority == 0 {
+					ch.Keys[j].Tier = "free"
+				} else {
+					ch.Keys[j].Tier = "paid"
+				}
+			}
+		}
+	}
+	for i := range c.Upstreams.Vertex {
+		ch := &c.Upstreams.Vertex[i]
+		if strings.TrimSpace(ch.DefaultLocation) == "" {
+			ch.DefaultLocation = "global"
+		}
+		if ch.Weight <= 0 {
+			ch.Weight = 1
+		}
+		if strings.TrimSpace(ch.AuthType) == "" {
+			switch {
+			case ch.ExpressAPIKey != "":
+				ch.AuthType = "express"
+			case ch.CredentialsJSON != "" || ch.CredentialsFile != "":
+				ch.AuthType = "service_account"
+			default:
+				ch.AuthType = "adc"
+			}
+		}
+	}
+	for i := range c.Models {
+		if strings.TrimSpace(c.Models[i].UpstreamModel) == "" {
+			c.Models[i].UpstreamModel = c.Models[i].ID
+		}
+	}
+}
+
+// Validate checks structural invariants before activating or saving a Config.
+func (c *Config) Validate() error {
+	seenChannels := make(map[string]bool)
+	for _, ch := range c.Upstreams.AIStudio {
+		if strings.TrimSpace(ch.ID) == "" {
+			return fmt.Errorf("aistudio channel missing id")
+		}
+		if seenChannels[ch.ID] {
+			return fmt.Errorf("duplicate upstream channel id %q", ch.ID)
+		}
+		seenChannels[ch.ID] = true
+	}
+	for _, ch := range c.Upstreams.Vertex {
+		if strings.TrimSpace(ch.ID) == "" {
+			return fmt.Errorf("vertex channel missing id")
+		}
+		if seenChannels[ch.ID] {
+			return fmt.Errorf("duplicate upstream channel id %q", ch.ID)
+		}
+		seenChannels[ch.ID] = true
+		if ch.AuthType != "express" && strings.TrimSpace(ch.ProjectID) == "" {
+			return fmt.Errorf("vertex channel %q requires project_id", ch.ID)
+		}
+	}
+	seenTokens := make(map[string]bool)
+	for _, tok := range c.Tokens {
+		if strings.TrimSpace(tok.Key) == "" {
+			return fmt.Errorf("client token %q has empty key", tok.ID)
+		}
+		if seenTokens[tok.Key] {
+			return fmt.Errorf("duplicate client token key for %q", tok.ID)
+		}
+		seenTokens[tok.Key] = true
+	}
+	return nil
+}
+
+// Clone deep-copies a Config via YAML round-trip so mutations never alias live snapshots.
+func (c *Config) Clone() (*Config, error) {
+	raw, err := yaml.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	var copyCfg Config
+	if err := yaml.Unmarshal(raw, &copyCfg); err != nil {
+		return nil, err
+	}
+	copyCfg.ApplyDefaults()
+	return &copyCfg, nil
+}
+
+// Manager holds the live atomic Config snapshot and coordinates fsnotify hot-reload + atomic saves.
+type Manager struct {
+	path      string
+	current   atomic.Pointer[Config]
+	writeMu   sync.Mutex
+	subMu     sync.RWMutex
+	listeners []func(*Config)
+	watcher   *fsnotify.Watcher
+	stopCh    chan struct{}
+}
+
+// LoadOrCreate reads path from disk (or writes DefaultConfig if missing) and returns a Manager.
+func LoadOrCreate(path string) (*Manager, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg *Config
+	if _, statErr := os.Stat(absPath); os.IsNotExist(statErr) {
+		cfg = DefaultConfig()
+		cfg.ApplyDefaults()
+		if err := atomicWriteYAML(absPath, cfg); err != nil {
+			return nil, fmt.Errorf("create default config: %w", err)
+		}
+	} else {
+		cfg, err = ReadFile(absPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	m := &Manager{
+		path:   absPath,
+		stopCh: make(chan struct{}),
+	}
+	m.current.Store(cfg)
+	return m, nil
+}
+
+// ReadFile parses, normalizes, and validates a YAML config file.
+func ReadFile(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseYAML(raw)
+}
+
+// ParseYAML parses, normalizes, and validates YAML bytes.
+func ParseYAML(raw []byte) (*Config, error) {
+	var cfg Config
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config yaml: %w", err)
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config: %w", err)
+	}
+	return &cfg, nil
+}
+
+// Get returns the active immutable Config snapshot in < 10 ns.
+func (m *Manager) Get() *Config {
+	return m.current.Load()
+}
+
+// Path returns the absolute path to config.yaml.
+func (m *Manager) Path() string {
+	return m.path
+}
+
+// RawYAML returns the serialized YAML bytes of the current configuration.
+func (m *Manager) RawYAML() ([]byte, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if b, err := os.ReadFile(m.path); err == nil {
+		return b, nil
+	}
+	return yaml.Marshal(m.Get())
+}
+
+// OnReload registers a listener invoked whenever config.yaml reloads or updates.
+func (m *Manager) OnReload(fn func(*Config)) {
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	m.listeners = append(m.listeners, fn)
+}
+
+// Update clones the active config, runs mutator, validates, atomically writes
+// config.yaml to disk, swaps the live pointer, and notifies listeners.
+func (m *Manager) Update(mutator func(*Config) error) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	next, err := m.Get().Clone()
+	if err != nil {
+		return err
+	}
+	if err := mutator(next); err != nil {
+		return err
+	}
+	next.ApplyDefaults()
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if err := atomicWriteYAML(m.path, next); err != nil {
+		return err
+	}
+	m.current.Store(next)
+	m.notify(next)
+	return nil
+}
+
+// ReplaceRawYAML validates raw YAML text, atomically writes it to config.yaml, and activates it.
+func (m *Manager) ReplaceRawYAML(raw []byte) error {
+	next, err := ParseYAML(raw)
+	if err != nil {
+		return err
+	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	if err := atomicWriteBytes(m.path, raw); err != nil {
+		return err
+	}
+	m.current.Store(next)
+	m.notify(next)
+	return nil
+}
+
+// StartWatch begins watching config.yaml's parent directory via fsnotify for live hot-reloads.
+func (m *Manager) StartWatch(onErr func(error)) error {
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(m.path)
+	if err := w.Add(dir); err != nil {
+		_ = w.Close()
+		return err
+	}
+	m.watcher = w
+	baseName := filepath.Base(m.path)
+
+	go func() {
+		var debounce *time.Timer
+		for {
+			select {
+			case <-m.stopCh:
+				if debounce != nil {
+					debounce.Stop()
+				}
+				return
+			case ev, ok := <-w.Events:
+				if !ok {
+					return
+				}
+				if filepath.Base(ev.Name) != baseName {
+					continue
+				}
+				if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
+					continue
+				}
+				if debounce != nil {
+					debounce.Stop()
+				}
+				debounce = time.AfterFunc(150*time.Millisecond, func() {
+					m.writeMu.Lock()
+					cfg, err := ReadFile(m.path)
+					if err != nil {
+						m.writeMu.Unlock()
+						if onErr != nil {
+							onErr(err)
+						}
+						return
+					}
+					m.current.Store(cfg)
+					m.writeMu.Unlock()
+					m.notify(cfg)
+				})
+			case err, ok := <-w.Errors:
+				if !ok {
+					return
+				}
+				if onErr != nil {
+					onErr(err)
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+// Close stops the fsnotify watcher cleanly.
+func (m *Manager) Close() error {
+	select {
+	case <-m.stopCh:
+	default:
+		close(m.stopCh)
+	}
+	if m.watcher != nil {
+		return m.watcher.Close()
+	}
+	return nil
+}
+
+func (m *Manager) notify(cfg *Config) {
+	m.subMu.RLock()
+	subs := append([]func(*Config){}, m.listeners...)
+	m.subMu.RUnlock()
+	for _, fn := range subs {
+		fn(cfg)
+	}
+}
+
+func atomicWriteYAML(path string, cfg *Config) error {
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return atomicWriteBytes(path, raw)
+}
+
+func atomicWriteBytes(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".gemmux-config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}

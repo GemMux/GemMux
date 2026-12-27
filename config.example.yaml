@@ -1,0 +1,119 @@
+# GemMux declarative configuration (hot-reloaded via fsnotify)
+server:
+  listen: ":8080"
+  admin_secret: "gemmux-change-me"
+  sqlite_path: "./data/gemmux.db"
+  request_max_bytes: 104857600 # 100 MiB
+
+files:
+  temp_dir: "./data/files"
+  max_local_bytes: 21474836480      # 20 GiB local disk cap (LRU evicts pushed files at 85%)
+  max_file_bytes: 2147483648        # 2 GiB per file
+  max_pdf_bytes: 52428800           # 50 MiB per PDF
+  gcs_max_active_bytes: 53687091200 # 50 GiB active Vertex GCS cap
+  retention_hours: 48
+  upload_idle_min: 30
+  gcs_prefix: "gemmux-tmp/"
+
+live:
+  max_session_minutes: 30
+  silence_timeout_sec: 90
+  billing_pulse_sec: 15
+  allow_webrtc_direct: true         # Auto-disabled when channel uses proxy_url
+
+upstreams:
+  aistudio:
+    - id: "aistudio-free-pool"
+      name: "AI Studio Free Keys"
+      enabled: true
+      priority: 0 # P0: consume Free Tier first, auto-failover to P1/P2 on 429
+      weight: 1
+      # Supports custom reverse proxy base_url in restricted networks
+      base_url: "https://generativelanguage.googleapis.com"
+      # Optional SOCKS5 or HTTP(S) proxy
+      proxy_url: ""
+      keys:
+        - id: "free-key-1"
+          api_key: "AIzaSy-REPLACE-ME"
+          project_id: "aistudio-proj-1"
+          tier: "free"
+          enabled: true
+
+  vertex:
+    - id: "vertex-prod"
+      name: "Vertex AI Enterprise Fallback"
+      enabled: false
+      priority: 2 # P2 fallback
+      weight: 1
+      project_id: "my-gcp-project"
+      default_location: "global" # transcribe models auto-switch to "us"
+      gcs_bucket: "my-gemmux-tmp-bucket"
+      # Vertex intentionally uses official googleapis.com endpoints; use proxy_url if needed
+      proxy_url: ""
+      auth_type: "service_account" # service_account | adc | express
+      credentials_file: "./service-account.json"
+      budget:
+        daily_usd: 20.0
+        monthly_usd: 200.0
+        max_concurrency: 20
+        max_bg_concurrency: 3
+        webhooks:
+          - url: "https://example.com/webhook"
+            format: "generic" # generic | feishu | telegram | slack
+            thresholds: [50, 80, 100]
+
+# Explicit model onboarding allowlist (unlisted/disabled models are rejected)
+models:
+  - id: "gemini-4-neon"
+    upstream_model: "gemini-4-neon"
+    enabled: true
+  - id: "gemini-4-hydrogen"
+    upstream_model: "gemini-4-hydrogen"
+    enabled: true
+  - id: "gemini-4-carbon"
+    upstream_model: "gemini-4-carbon"
+    enabled: true
+  - id: "gemini-helium"
+    upstream_model: "gemini-helium"
+    enabled: true
+  - id: "gemini-transcribe-1"
+    upstream_model: "gemini-transcribe-1"
+    enabled: true
+  - id: "gemini-3.8-flash-tts"
+    upstream_model: "gemini-3.8-flash-tts"
+    enabled: true
+  - id: "gemini-live-duplex-1"
+    upstream_model: "gemini-live-duplex-1"
+    enabled: true
+  - id: "whisper-1"
+    upstream_model: "gemini-transcribe-1"
+    enabled: true
+  - id: "tts-1"
+    upstream_model: "gemini-3.8-flash-tts"
+    enabled: true
+  - id: "deep-research-preview-04-2026"
+    upstream_model: "deep-research-preview-04-2026"
+    enabled: true
+  # Cross-protocol aliases (response model field is automatically backfilled)
+  - id: "claude-sonnet-4-5"
+    upstream_model: "gemini-4-neon"
+    enabled: true
+  - id: "gpt-4o"
+    upstream_model: "gemini-4-neon"
+    enabled: true
+
+# Downstream issued API keys
+tokens:
+  - id: "local-dev"
+    name: "Local Development Token"
+    key: "gm-sk-local-dev"
+    enabled: true
+    allowed_models: [] # empty = all enabled models
+    budget:
+      daily_usd: 10.0
+      max_concurrency: 10
+      max_bg_concurrency: 2
+    overrides:
+      force_set: {}
+      default_set: {}
+      strip_paths: []

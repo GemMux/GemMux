@@ -1,0 +1,356 @@
+// Package admin implements GemMux's native /api/admin/v1 REST control plane
+// protected by a single Admin Secret (aligned with CLIProxyAPI's simplicity).
+package admin
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gemmux/gemmux/internal/catalog"
+	"github.com/gemmux/gemmux/internal/config"
+	"github.com/gemmux/gemmux/internal/files"
+	"github.com/gemmux/gemmux/internal/ledger"
+	"github.com/gemmux/gemmux/internal/live"
+	"github.com/gemmux/gemmux/internal/scheduler"
+	"github.com/gemmux/gemmux/internal/upstream/proxy"
+)
+
+// Handler serves /api/admin/v1/* endpoints.
+type Handler struct {
+	cfgMgr    *config.Manager
+	catalog   *catalog.Catalog
+	scheduler *scheduler.Scheduler
+	ledger    *ledger.Ledger
+	proxyPool *proxy.Pool
+	files     *files.Manager
+	live      *live.Handler
+	mux       *http.ServeMux
+}
+
+// New constructs the Admin REST API handler.
+func New(cfgMgr *config.Manager, cat *catalog.Catalog, sched *scheduler.Scheduler, led *ledger.Ledger, pool *proxy.Pool) *Handler {
+	h := &Handler{
+		cfgMgr:    cfgMgr,
+		catalog:   cat,
+		scheduler: sched,
+		ledger:    led,
+		proxyPool: pool,
+		mux:       http.NewServeMux(),
+	}
+	h.routes()
+	return h
+}
+
+// AttachRuntimeModules attaches optional v0.2 Files & Live telemetry providers.
+func (h *Handler) AttachRuntimeModules(fm *files.Manager, lv *live.Handler) {
+	h.files = fm
+	h.live = lv
+}
+
+func (h *Handler) routes() {
+	h.mux.HandleFunc("GET /api/admin/v1/dashboard", h.handleDashboard)
+	h.mux.HandleFunc("GET /api/admin/v1/config", h.handleGetConfig)
+	h.mux.HandleFunc("PUT /api/admin/v1/config", h.handlePutConfig)
+	h.mux.HandleFunc("GET /api/admin/v1/config/yaml", h.handleGetYAML)
+	h.mux.HandleFunc("PUT /api/admin/v1/config/yaml", h.handlePutYAML)
+	h.mux.HandleFunc("GET /api/admin/v1/pricing", h.handlePricing)
+	h.mux.HandleFunc("GET /api/admin/v1/usage", h.handleUsage)
+	h.mux.HandleFunc("POST /api/admin/v1/upstreams/fetch-models", h.handleFetchModels)
+	h.mux.HandleFunc("POST /api/admin/v1/models/upsert", h.handleUpsertModel)
+	h.mux.HandleFunc("POST /api/admin/v1/tokens", h.handleCreateToken)
+	h.mux.HandleFunc("DELETE /api/admin/v1/tokens/{id}", h.handleDeleteToken)
+	h.mux.HandleFunc("GET /api/admin/v1/files", h.handleFilesStatus)
+	h.mux.HandleFunc("GET /api/admin/v1/live", h.handleLiveStatus)
+}
+
+func (h *Handler) handleFilesStatus(w http.ResponseWriter, _ *http.Request) {
+	if h.files == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"entries": []any{}, "lifecycle_warnings": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, h.files.SnapshotStatus())
+}
+
+func (h *Handler) handleLiveStatus(w http.ResponseWriter, _ *http.Request) {
+	if h.live == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": h.live.ActiveSessionsSnapshot()})
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !h.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or missing admin secret"})
+		return
+	}
+	h.mux.ServeHTTP(w, r)
+}
+
+func (h *Handler) authorized(r *http.Request) bool {
+	secret := strings.TrimSpace(h.cfgMgr.Get().Server.AdminSecret)
+	if secret == "" {
+		return true
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
+	if provided == "" {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			provided = strings.TrimSpace(auth[7:])
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) == 1
+}
+
+func (h *Handler) handleDashboard(w http.ResponseWriter, _ *http.Request) {
+	cfg := h.cfgMgr.Get()
+	enabledModels := 0
+	for _, m := range cfg.Models {
+		if m.Enabled {
+			enabledModels++
+		}
+	}
+	activeTokens := 0
+	for _, t := range cfg.Tokens {
+		if t.Enabled {
+			activeTokens++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": map[string]any{
+			"aistudio_channels": len(cfg.Upstreams.AIStudio),
+			"vertex_channels":   len(cfg.Upstreams.Vertex),
+			"enabled_models":    enabledModels,
+			"total_models":      len(cfg.Models),
+			"active_tokens":     activeTokens,
+		},
+		"scopes": h.ledger.SnapshotStats(),
+		"health": h.scheduler.HealthSnapshot(cfg),
+	})
+}
+
+func (h *Handler) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.cfgMgr.Get())
+}
+
+func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	var incoming config.Config
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&incoming); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	err := h.cfgMgr.Update(func(c *config.Config) error {
+		// Preserve admin_secret if omitted by UI payload.
+		if strings.TrimSpace(incoming.Server.AdminSecret) == "" {
+			incoming.Server.AdminSecret = c.Server.AdminSecret
+		}
+		*c = incoming
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	h.scheduler.ResetDeadKeys()
+	writeJSON(w, http.StatusOK, h.cfgMgr.Get())
+}
+
+func (h *Handler) handleGetYAML(w http.ResponseWriter, _ *http.Request) {
+	raw, err := h.cfgMgr.RawYAML()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (h *Handler) handlePutYAML(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := h.cfgMgr.ReplaceRawYAML(raw); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	h.scheduler.ResetDeadKeys()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (h *Handler) handlePricing(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pricing": h.catalog.AllPricingSpecs(),
+	})
+}
+
+func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if q := r.URL.Query().Get("limit"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	logs, err := h.ledger.RecentUsage(limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (h *Handler) handleFetchModels(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ChannelID string `json:"channel_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	cfg := h.cfgMgr.Get()
+	for i := range cfg.Upstreams.AIStudio {
+		ch := &cfg.Upstreams.AIStudio[i]
+		if ch.ID != req.ChannelID {
+			continue
+		}
+		var apiKey string
+		for _, k := range ch.Keys {
+			if k.Enabled && strings.TrimSpace(k.APIKey) != "" {
+				apiKey = k.APIKey
+				break
+			}
+		}
+		if apiKey == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no enabled API key in channel"})
+			return
+		}
+		client, err := h.proxyPool.ClientFor(ch.ProxyURL)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		models, err := catalog.FetchAIStudioModels(r.Context(), client, ch.BaseURL, apiKey)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"models": models})
+		return
+	}
+
+	// Vertex publisher catalog baseline (since Vertex does not expose an unauthenticated global model list).
+	for i := range cfg.Upstreams.Vertex {
+		if cfg.Upstreams.Vertex[i].ID == req.ChannelID {
+			specs := h.catalog.AllPricingSpecs()
+			models := make([]catalog.UpstreamModelInfo, 0, len(specs))
+			for _, s := range specs {
+				models = append(models, catalog.UpstreamModelInfo{
+					ID:          s.ModelID,
+					DisplayName: s.ModelID,
+					Source:      "vertex",
+				})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"models": models})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream channel not found"})
+}
+
+func (h *Handler) handleUpsertModel(w http.ResponseWriter, r *http.Request) {
+	var m config.ModelConfig
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&m); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(m.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model id is required"})
+		return
+	}
+	if strings.TrimSpace(m.UpstreamModel) == "" {
+		m.UpstreamModel = m.ID
+	}
+	err := h.cfgMgr.Update(func(c *config.Config) error {
+		for i := range c.Models {
+			if strings.EqualFold(c.Models[i].ID, m.ID) {
+				c.Models[i] = m
+				return nil
+			}
+		}
+		c.Models = append(c.Models, m)
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": h.cfgMgr.Get().Models})
+}
+
+func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	var tok config.ClientToken
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&tok); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(tok.Key) == "" {
+		tok.Key = "gm-sk-" + randomHex(20)
+	}
+	if strings.TrimSpace(tok.ID) == "" {
+		tok.ID = "tok-" + randomHex(6)
+	}
+	if strings.TrimSpace(tok.Name) == "" {
+		tok.Name = tok.ID
+	}
+	tok.Enabled = true
+	err := h.cfgMgr.Update(func(c *config.Config) error {
+		c.Tokens = append(c.Tokens, tok)
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, tok)
+}
+
+func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := h.cfgMgr.Update(func(c *config.Config) error {
+		filtered := make([]config.ClientToken, 0, len(c.Tokens))
+		for _, t := range c.Tokens {
+			if t.ID != id {
+				filtered = append(filtered, t)
+			}
+		}
+		c.Tokens = filtered
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

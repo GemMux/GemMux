@@ -1,0 +1,32 @@
+# Local planning & design docs (never commit)
+gemmux.html
+PLAN.md
+
+# Local workspace overrides
+go.work
+go.work.sum
+
+# Runtime data & local configs
+config.yaml
+*.db
+*.db-shm
+*.db-wal
+data/
+plugins/*.wasm
+
+# Build artifacts
+bin/
+dist/
+gemmux
+gemmux-desktop
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
