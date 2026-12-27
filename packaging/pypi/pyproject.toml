@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemmux"
+version = "0.3.0"
+description = "Zero-dependency launcher for GemMux (unified Google AI Studio & Vertex AI gateway)"
+readme = "../../README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+
+[project.scripts]
+gemmux = "gemmux_cli:main"
+
+[project.urls]
+Homepage = "https://github.com/GemMux/GemMux"

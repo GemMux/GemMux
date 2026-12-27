@@ -8,6 +8,7 @@ require (
 	github.com/gemmux/gemmux/sdk v0.0.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/tetratelabs/wazero v1.12.0
 	github.com/tidwall/gjson v1.22.2
 	github.com/tidwall/sjson v1.2.12
 	golang.org/x/net v0.65.0

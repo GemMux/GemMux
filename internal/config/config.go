@@ -21,10 +21,31 @@ type Config struct {
 	Server    ServerConfig    `yaml:"server" json:"server"`
 	Files     FilesConfig     `yaml:"files,omitempty" json:"files,omitempty"`
 	Live      LiveConfig      `yaml:"live,omitempty" json:"live,omitempty"`
+	Plugins   PluginsConfig   `yaml:"plugins,omitempty" json:"plugins,omitempty"`
 	Upstreams UpstreamsConfig `yaml:"upstreams" json:"upstreams"`
 	Models    []ModelConfig   `yaml:"models" json:"models"`
 	Tokens    []ClientToken   `yaml:"tokens" json:"tokens"`
 	Overrides OverrideRules   `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+}
+
+// PluginsConfig controls Track B wazero WASM hot-load plugins.
+type PluginsConfig struct {
+	Dir             string                `yaml:"dir,omitempty" json:"dir,omitempty"`                           // default: ./plugins
+	TimeoutMS       int                   `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`             // default: 500
+	MaxMemoryPages  uint32                `yaml:"max_memory_pages,omitempty" json:"max_memory_pages,omitempty"` // default: 256 (16 MiB)
+	Entries         []WASMPluginEntry     `yaml:"entries,omitempty" json:"entries,omitempty"`
+}
+
+// WASMPluginEntry configures a hot-loaded .wasm plugin's permissions and settings.
+type WASMPluginEntry struct {
+	Name         string         `yaml:"name" json:"name"`
+	File         string         `yaml:"file" json:"file"`
+	Enabled      bool           `yaml:"enabled" json:"enabled"`
+	SHA256       string         `yaml:"sha256,omitempty" json:"sha256,omitempty"`
+	Hooks        []string       `yaml:"hooks,omitempty" json:"hooks,omitempty"` // request_json | sse_text | usage_settled
+	AllowHTTP    bool           `yaml:"allow_http,omitempty" json:"allow_http,omitempty"`
+	AllowedHosts []string       `yaml:"allowed_hosts,omitempty" json:"allowed_hosts,omitempty"`
+	Config       map[string]any `yaml:"config,omitempty" json:"config,omitempty"`
 }
 
 // FilesConfig controls local Store-and-Forward staging, security caps, and GCS GC.
@@ -251,6 +272,15 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Live.BillingPulseSec <= 0 {
 		c.Live.BillingPulseSec = 15
+	}
+	if strings.TrimSpace(c.Plugins.Dir) == "" {
+		c.Plugins.Dir = "./plugins"
+	}
+	if c.Plugins.TimeoutMS <= 0 {
+		c.Plugins.TimeoutMS = 500
+	}
+	if c.Plugins.MaxMemoryPages == 0 {
+		c.Plugins.MaxMemoryPages = 256 // 16 MiB
 	}
 	for i := range c.Upstreams.AIStudio {
 		ch := &c.Upstreams.AIStudio[i]

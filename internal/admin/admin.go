@@ -14,11 +14,13 @@ import (
 
 	"github.com/gemmux/gemmux/internal/catalog"
 	"github.com/gemmux/gemmux/internal/config"
+	"github.com/gemmux/gemmux/internal/desktop"
 	"github.com/gemmux/gemmux/internal/files"
 	"github.com/gemmux/gemmux/internal/ledger"
 	"github.com/gemmux/gemmux/internal/live"
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
+	"github.com/gemmux/gemmux/internal/wasmhost"
 )
 
 // Handler serves /api/admin/v1/* endpoints.
@@ -30,6 +32,8 @@ type Handler struct {
 	proxyPool *proxy.Pool
 	files     *files.Manager
 	live      *live.Handler
+	wasm      *wasmhost.Manager
+	injector  *desktop.Injector
 	mux       *http.ServeMux
 }
 
@@ -53,6 +57,12 @@ func (h *Handler) AttachRuntimeModules(fm *files.Manager, lv *live.Handler) {
 	h.live = lv
 }
 
+// AttachV03Modules attaches optional v0.3 wazero WASM host & local CLI tool injector.
+func (h *Handler) AttachV03Modules(wm *wasmhost.Manager, inj *desktop.Injector) {
+	h.wasm = wm
+	h.injector = inj
+}
+
 func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/admin/v1/dashboard", h.handleDashboard)
 	h.mux.HandleFunc("GET /api/admin/v1/config", h.handleGetConfig)
@@ -67,6 +77,81 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("DELETE /api/admin/v1/tokens/{id}", h.handleDeleteToken)
 	h.mux.HandleFunc("GET /api/admin/v1/files", h.handleFilesStatus)
 	h.mux.HandleFunc("GET /api/admin/v1/live", h.handleLiveStatus)
+	h.mux.HandleFunc("GET /api/admin/v1/plugins", h.handlePluginsStatus)
+	h.mux.HandleFunc("POST /api/admin/v1/plugins/reload", h.handlePluginsReload)
+	h.mux.HandleFunc("GET /api/admin/v1/desktop/clients", h.handleDesktopClients)
+	h.mux.HandleFunc("POST /api/admin/v1/desktop/inject", h.handleDesktopInject)
+	h.mux.HandleFunc("POST /api/admin/v1/desktop/restore", h.handleDesktopRestore)
+}
+
+func (h *Handler) handlePluginsStatus(w http.ResponseWriter, _ *http.Request) {
+	if h.wasm == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"plugins": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+}
+
+func (h *Handler) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
+	if h.wasm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "wasmhost unavailable"})
+		return
+	}
+	if err := h.wasm.Reload(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+}
+
+func (h *Handler) handleDesktopClients(w http.ResponseWriter, _ *http.Request) {
+	if h.injector == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"clients": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clients": h.injector.ListClients()})
+}
+
+func (h *Handler) handleDesktopInject(w http.ResponseWriter, r *http.Request) {
+	if h.injector == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "desktop injector unavailable"})
+		return
+	}
+	var req struct {
+		ToolID  string `json:"tool_id"`
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := h.injector.Inject(req.ToolID, req.BaseURL, req.APIKey)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *Handler) handleDesktopRestore(w http.ResponseWriter, r *http.Request) {
+	if h.injector == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "desktop injector unavailable"})
+		return
+	}
+	var req struct {
+		ToolID string `json:"tool_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := h.injector.Restore(req.ToolID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (h *Handler) handleFilesStatus(w http.ResponseWriter, _ *http.Request) {

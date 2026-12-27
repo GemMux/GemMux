@@ -21,6 +21,12 @@ live:
   billing_pulse_sec: 15
   allow_webrtc_direct: true         # Auto-disabled when channel uses proxy_url
 
+plugins:
+  dir: "./plugins"
+  timeout_ms: 500
+  max_memory_pages: 256             # 16 MiB linear memory sandbox cap
+  entries: []                       # Auto-discovers *.wasm + optional <name>.json sidecar
+
 upstreams:
   aistudio:
     - id: "aistudio-free-pool"

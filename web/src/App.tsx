@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   Copy,
+  Cpu,
   Database,
   Download,
   FileCode2,
@@ -15,10 +16,32 @@ import {
   RefreshCw,
   Server,
   ShieldAlert,
+  Terminal,
   Trash2,
 } from 'lucide-react'
 
-type Tab = 'overview' | 'livefiles' | 'upstreams' | 'models' | 'tokens' | 'yaml'
+type Tab = 'overview' | 'livefiles' | 'upstreams' | 'models' | 'tokens' | 'plugins' | 'yaml'
+
+interface WASMPlugin {
+  name: string
+  file: string
+  sha256: string
+  enabled: boolean
+  hooks: string[]
+  allow_http: boolean
+  allowed_hosts?: string[]
+  loaded_at: string
+  error?: string
+}
+
+interface DesktopClient {
+  id: string
+  name: string
+  config_path: string
+  exists: boolean
+  injected: boolean
+  backup_available: boolean
+}
 
 interface LiveSession {
   session_id: string
@@ -183,6 +206,8 @@ export default function App() {
   const [usage, setUsage] = useState<UsageLog[]>([])
   const [liveSessions, setLiveSessions] = useState<LiveSession[]>([])
   const [filesStatus, setFilesStatus] = useState<FilesStatus | null>(null)
+  const [wasmPlugins, setWasmPlugins] = useState<WASMPlugin[]>([])
+  const [desktopClients, setDesktopClients] = useState<DesktopClient[]>([])
   const [yamlText, setYamlText] = useState<string>('')
   const [statusMsg, setStatusMsg] = useState<string>('')
   const [loading, setLoading] = useState<boolean>(false)
@@ -221,7 +246,7 @@ export default function App() {
     async (overrideSecret?: string) => {
       setLoading(true)
       try {
-        const [dRes, cRes, pRes, uRes, yRes, lRes, fRes] = await Promise.all([
+        const [dRes, cRes, pRes, uRes, yRes, lRes, fRes, wRes, cliRes] = await Promise.all([
           apiFetch('/api/admin/v1/dashboard', undefined, overrideSecret),
           apiFetch('/api/admin/v1/config', undefined, overrideSecret),
           apiFetch('/api/admin/v1/pricing', undefined, overrideSecret),
@@ -229,6 +254,8 @@ export default function App() {
           apiFetch('/api/admin/v1/config/yaml', undefined, overrideSecret),
           apiFetch('/api/admin/v1/live', undefined, overrideSecret),
           apiFetch('/api/admin/v1/files', undefined, overrideSecret),
+          apiFetch('/api/admin/v1/plugins', undefined, overrideSecret),
+          apiFetch('/api/admin/v1/desktop/clients', undefined, overrideSecret),
         ])
         setDashboard(await dRes.json())
         setCfg(await cRes.json())
@@ -240,6 +267,10 @@ export default function App() {
         const lJson = await lRes.json()
         setLiveSessions(lJson.sessions || [])
         setFilesStatus(await fRes.json())
+        const wJson = await wRes.json()
+        setWasmPlugins(wJson.plugins || [])
+        const cliJson = await cliRes.json()
+        setDesktopClients(cliJson.clients || [])
         setAuthed(true)
         setAuthError('')
       } catch (err) {
@@ -353,6 +384,45 @@ export default function App() {
     }
   }
 
+  const reloadPlugins = async () => {
+    try {
+      await apiFetch('/api/admin/v1/plugins/reload', { method: 'POST' })
+      setStatusMsg('Hot-reloaded WASM plugins')
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Plugin reload failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const injectClientTool = async (toolID: string) => {
+    const firstKey = cfg?.tokens.find((t) => t.enabled)?.key || 'gm-sk-local-dev'
+    try {
+      await apiFetch('/api/admin/v1/desktop/inject', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool_id: toolID, base_url: window.location.origin, api_key: firstKey }),
+      })
+      setStatusMsg(`Injected GemMux config into ${toolID} (backup saved)`)
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Inject failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const restoreClientTool = async (toolID: string) => {
+    try {
+      await apiFetch('/api/admin/v1/desktop/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool_id: toolID }),
+      })
+      setStatusMsg(`Restored original backup for ${toolID}`)
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Restore failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   const saveYAML = async () => {
     try {
       await apiFetch('/api/admin/v1/config/yaml', {
@@ -415,6 +485,7 @@ export default function App() {
     { id: 'upstreams', label: 'Upstreams', icon: <Server className="w-4 h-4" /> },
     { id: 'models', label: 'Models & Pricing', icon: <Layers className="w-4 h-4" /> },
     { id: 'tokens', label: 'Client Tokens', icon: <KeyRound className="w-4 h-4" /> },
+    { id: 'plugins', label: 'Plugins & CLI', icon: <Cpu className="w-4 h-4" /> },
     { id: 'yaml', label: 'config.yaml', icon: <FileCode2 className="w-4 h-4" /> },
   ]
 
@@ -1034,6 +1105,128 @@ export default function App() {
                 <pre className="font-mono text-xs text-slate-700 whitespace-pre-wrap">
                   {`ANTHROPIC_BASE_URL=${origin} ANTHROPIC_API_KEY=gm-sk-local-dev claude\nOPENAI_BASE_URL=${origin}/v1 OPENAI_API_KEY=gm-sk-local-dev`}
                 </pre>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {tab === 'plugins' && (
+          <div className="space-y-10">
+            <section>
+              <div className="flex flex-wrap items-center justify-between gap-4 mb-3">
+                <div>
+                  <h2 className="text-lg font-bold flex items-center gap-2">
+                    <Cpu className="w-4 h-4 text-blue-700" />
+                    Track B WASM Plugins (wazero Zero-CGO Sandbox)
+                  </h2>
+                  <p className="text-sm text-slate-600">
+                    Drop <code className="font-mono">*.wasm</code> into <code className="font-mono">./plugins/</code>{' '}
+                    for automatic hot-reload (16 MiB RAM cap · 500 ms timeout · binary audio/files bypassed).
+                  </p>
+                </div>
+                <button
+                  onClick={() => void reloadPlugins()}
+                  className="border border-slate-900 px-3 py-1.5 font-mono text-xs hover:bg-slate-900 hover:text-white cursor-pointer"
+                >
+                  Hot-Reload ./plugins/
+                </button>
+              </div>
+              <div className="overflow-x-auto border-t-2 border-b-2 border-slate-900">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-900 text-left font-mono text-xs text-slate-700">
+                      <th className="py-2.5 pr-4">Plugin</th>
+                      <th className="py-2.5 pr-4">Hooks</th>
+                      <th className="py-2.5 pr-4">HTTP Host Call</th>
+                      <th className="py-2.5 pr-4">SHA-256</th>
+                      <th className="py-2.5">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {wasmPlugins.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-4 font-mono text-xs text-slate-500">
+                          No .wasm plugins loaded (Fast-Path zero-parse mode 100% active). Build examples in
+                          plugins/examples/.
+                        </td>
+                      </tr>
+                    ) : (
+                      wasmPlugins.map((p) => (
+                        <tr key={p.name} className="border-b border-slate-200 last:border-0 font-mono text-xs">
+                          <td className="py-2.5 pr-4 font-semibold text-slate-900">{p.name}</td>
+                          <td className="py-2.5 pr-4 text-blue-800">{(p.hooks || []).join(', ')}</td>
+                          <td className="py-2.5 pr-4">{p.allow_http ? (p.allowed_hosts || []).join(', ') : 'Denied'}</td>
+                          <td className="py-2.5 pr-4 text-slate-500">{p.sha256 ? p.sha256.slice(0, 14) + '…' : '—'}</td>
+                          <td className="py-2.5">
+                            {p.error ? (
+                              <span className="text-red-700">{p.error}</span>
+                            ) : (
+                              <span className={p.enabled ? 'text-teal-700 font-semibold' : 'text-slate-400'}>
+                                {p.enabled ? 'ACTIVE' : 'DISABLED'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section>
+              <h2 className="text-lg font-bold mb-1 flex items-center gap-2">
+                <Terminal className="w-4 h-4 text-teal-700" />
+                Local AI Coding Tool 1-Click Config Injector
+              </h2>
+              <p className="text-sm text-slate-600 mb-4">
+                Automatically backs up original tool settings under <code className="font-mono">~/.gemmux/backups/</code>{' '}
+                before writing GemMux local endpoints.
+              </p>
+              <div className="overflow-x-auto border-t-2 border-b-2 border-slate-900">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-900 text-left font-mono text-xs text-slate-700">
+                      <th className="py-2.5 pr-4">Client Tool</th>
+                      <th className="py-2.5 pr-4">Config File</th>
+                      <th className="py-2.5 pr-4">State</th>
+                      <th className="py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {desktopClients.map((c) => (
+                      <tr key={c.id} className="border-b border-slate-200 last:border-0 font-mono text-xs">
+                        <td className="py-2.5 pr-4 font-semibold text-slate-900">{c.name}</td>
+                        <td className="py-2.5 pr-4 text-slate-600">{c.config_path}</td>
+                        <td className="py-2.5 pr-4">
+                          {c.injected ? (
+                            <span className="text-teal-700 font-semibold">MANAGED BY GEMMUX</span>
+                          ) : c.exists ? (
+                            <span className="text-slate-700">Detected</span>
+                          ) : (
+                            <span className="text-slate-400">Not initialized</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 text-right space-x-2">
+                          <button
+                            onClick={() => void injectClientTool(c.id)}
+                            className="bg-slate-900 text-white px-2.5 py-1 hover:bg-blue-700 cursor-pointer"
+                          >
+                            Inject
+                          </button>
+                          {c.backup_available && (
+                            <button
+                              onClick={() => void restoreClientTool(c.id)}
+                              className="border border-slate-300 px-2.5 py-1 hover:border-slate-900 cursor-pointer"
+                            >
+                              Restore Backup
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </section>
           </div>
