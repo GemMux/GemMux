@@ -2,8 +2,9 @@ PackageIdentifier: GemMux.GemMux
 PackageVersion: 0.3.0
 PackageLocale: en-US
 Publisher: GemMux
-PublisherUrl: https://github.com/GemMux/GemMux
+PublisherUrl: https://gemmux.ellery.me
 PackageName: GemMux
+PackageUrl: https://github.com/GemMux/GemMux
 License: Apache-2.0
 ShortDescription: Unified multi-protocol, bill-shock-proof gateway for Google AI Studio and Vertex AI
 ManifestType: defaultLocale

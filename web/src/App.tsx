@@ -441,7 +441,8 @@ export default function App() {
     return (
       <div className="min-h-screen bg-white flex items-center justify-center p-6">
         <form onSubmit={handleLogin} className="w-full max-w-md border-t-2 border-slate-900 pt-8">
-          <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-blue-700 mb-3">
+          <div className="flex items-center gap-2.5 text-xs font-mono uppercase tracking-wider text-blue-700 mb-3">
+            <img src="/logo-light.svg" alt="GemMux" className="w-6 h-6" />
             <Lock className="w-3.5 h-3.5" />
             GemMux Control Plane
           </div>
@@ -496,6 +497,7 @@ export default function App() {
       <header className="border-b-2 border-slate-900 px-6 lg:px-12 py-5 flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-3">
+            <img src="/logo-light.svg" alt="GemMux" className="w-8 h-8" />
             <h1 className="text-2xl font-bold tracking-tight">GemMux</h1>
             <span className="font-mono text-xs px-2 py-0.5 border border-slate-300 text-slate-600">
               AI Studio · Vertex AI Gateway

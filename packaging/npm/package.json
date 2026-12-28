@@ -3,6 +3,7 @@
   "version": "0.3.0",
   "description": "Zero-dependency launcher for GemMux (unified Google AI Studio & Vertex AI gateway)",
   "license": "Apache-2.0",
+  "homepage": "https://gemmux.ellery.me",
   "repository": {
     "type": "git",
     "url": "https://github.com/GemMux/GemMux.git"

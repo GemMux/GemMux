@@ -1,0 +1,33 @@
+# Compiled binaries & build outputs
+bin/
+dist/
+gemmux
+gemmux-desktop
+
+# Local workspace & runtime data
+data/
+plugins/*.wasm
+config.yaml
+go.work
+go.work.sum
+*.db
+*.db-*
+
+# Frontend dependencies & local dist (rebuilt cleanly in Docker builder stage)
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Desktop & packaging artifacts
+desktop/build/
+packaging/
+
+# Git metadata & local notes
+.git/
+.github/
+assets/org-avatar.png
+gemmux.html
+PLAN.md
+.env
+.env.*
+.DS_Store

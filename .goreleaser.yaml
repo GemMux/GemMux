@@ -32,7 +32,9 @@ archives:
           - zip
     files:
       - LICENSE
+      - NOTICE
       - README.md
+      - README.zh-CN.md
       - config.example.yaml
 
 checksum:

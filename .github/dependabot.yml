@@ -1,0 +1,48 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      go-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "gomod"
+    directory: "/desktop"
+    schedule:
+      interval: "monthly"
+    groups:
+      desktop-go-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "monthly"
+    groups:
+      web-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      github-actions-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    ignore:
+      - dependency-name: "node"
+        versions:
+          - "~> 25.0"
+          - "~> 27.0"
+          - "~> 29.0"

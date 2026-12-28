@@ -14,4 +14,6 @@ requires-python = ">=3.9"
 gemmux = "gemmux_cli:main"
 
 [project.urls]
-Homepage = "https://github.com/GemMux/GemMux"
+Homepage = "https://gemmux.ellery.me"
+Documentation = "https://gemmux.ellery.me"
+Repository = "https://github.com/GemMux/GemMux"
