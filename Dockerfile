@@ -7,7 +7,7 @@ COPY web/ ./
 RUN bun run build
 
 # Stage 2: Build zero-CGO Go binary
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
