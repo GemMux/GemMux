@@ -6,10 +6,13 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,6 +28,7 @@ import (
 	"github.com/gemmux/gemmux/internal/ledger"
 	"github.com/gemmux/gemmux/internal/live"
 	"github.com/gemmux/gemmux/internal/scheduler"
+	"github.com/gemmux/gemmux/internal/telemetry"
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
@@ -41,13 +45,16 @@ type Options struct {
 
 // Server owns all GemMux subsystems and HTTP lifecycle.
 type Server struct {
-	cfgMgr   *config.Manager
-	ledger   *ledger.Ledger
-	affinity *affinity.Store
-	files    *files.Manager
-	wasm     *wasmhost.Manager
-	httpSrv  *http.Server
-	addr     string
+	cfgMgr     *config.Manager
+	ledger     *ledger.Ledger
+	filesDB    *sql.DB // Optional node-local SQLite handle when ledger runs on PostgreSQL
+	affinity   *affinity.Store
+	files      *files.Manager
+	wasm       *wasmhost.Manager
+	telemetry  *telemetry.Provider
+	stopBgCh   chan struct{}
+	httpSrv    *http.Server
+	addr       string
 }
 
 // New initializes every GemMux subsystem (config, SQLite ledger, affinity,
@@ -68,28 +75,58 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		listenAddr = cfg.Server.Listen
 	}
 
-	led, err := ledger.Open(cfg.Server.SQLitePath)
+	led, err := ledger.OpenWithStorage(ctx, cfg.Server.SQLitePath, cfg.Storage)
 	if err != nil {
 		_ = cfgMgr.Close()
-		return nil, fmt.Errorf("open sqlite ledger: %w", err)
+		return nil, fmt.Errorf("open ledger (%s): %w", cfg.Storage.Driver, err)
 	}
 
-	aff, err := affinity.New(led.DB(), 65536)
+	aff, err := affinity.NewWithDialect(led.DB(), led.Dialect(), 65536)
 	if err != nil {
 		_ = led.Close()
 		_ = cfgMgr.Close()
 		return nil, fmt.Errorf("init affinity store: %w", err)
 	}
 
+	tel, err := telemetry.New(ctx, cfg.Telemetry, led.SnapshotStats)
+	if err != nil {
+		aff.Close()
+		_ = led.Close()
+		_ = cfgMgr.Close()
+		return nil, fmt.Errorf("init telemetry: %w", err)
+	}
+
+	stopBgCh := make(chan struct{})
 	cat := catalog.New()
 	if cfg.Server.PriceSyncURL != "" {
-		go func() {
+		syncOnce := func() {
+			u := cfgMgr.Get().Server.PriceSyncURL
+			if strings.TrimSpace(u) == "" {
+				return
+			}
 			pCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if n, err := cat.SyncRemotePricing(pCtx, nil, cfg.Server.PriceSyncURL); err != nil {
+			if n, err := cat.SyncRemotePricing(pCtx, nil, u); err != nil {
 				log.Printf("[gemmux] remote pricing sync warning: %v", err)
 			} else if n > 0 {
 				log.Printf("[gemmux] synced %d remote pricing specs", n)
+			}
+		}
+		go func() {
+			syncOnce()
+			interval := time.Duration(cfg.Server.PriceSyncIntervalHours) * time.Hour
+			if interval <= 0 {
+				interval = 24 * time.Hour
+			}
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopBgCh:
+					return
+				case <-ticker.C:
+					syncOnce()
+				}
 			}
 		}()
 	}
@@ -99,8 +136,27 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	aisTrans := aistudio.New(proxyPool)
 	vtxTrans := vertex.New(proxyPool)
 
-	fileMgr, err := files.New(cfgMgr, led.DB(), proxyPool, vtxTrans)
+	// When using shared PostgreSQL for cluster ledger/affinity, keep node-local
+	// temporary file staging metadata in a node-local SQLite WAL file.
+	filesDB := led.DB()
+	var ownedFilesDB *sql.DB
+	if led.Dialect() == "postgres" {
+		if mkErr := os.MkdirAll(cfg.Files.TempDir, 0o755); mkErr == nil {
+			localPath := filepath.Join(cfg.Files.TempDir, "files_cache.db")
+			if db, dErr := sql.Open("sqlite", localPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"); dErr == nil {
+				db.SetMaxOpenConns(1)
+				filesDB = db
+				ownedFilesDB = db
+			}
+		}
+	}
+
+	fileMgr, err := files.New(cfgMgr, filesDB, proxyPool, vtxTrans)
 	if err != nil {
+		if ownedFilesDB != nil {
+			_ = ownedFilesDB.Close()
+		}
+		_ = tel.Shutdown(context.Background())
 		aff.Close()
 		_ = led.Close()
 		_ = cfgMgr.Close()
@@ -158,15 +214,20 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		Files:     fileMgr,
 		Audio:     audioHandler,
 		Live:      liveHandler,
+		Telemetry: tel,
 	})
 	adm := admin.New(cfgMgr, cat, sched, led, proxyPool)
 	adm.AttachRuntimeModules(fileMgr, liveHandler)
 	adm.AttachV03Modules(wasmMgr, inj)
 	ui := gemmux.WebUIHandler()
+	promPath := tel.PrometheusPath()
+	promHandler := tel.PrometheusHandler()
 
-	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var rootHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
+		case promPath != "" && p == promPath:
+			promHandler.ServeHTTP(w, r)
 		case strings.HasPrefix(p, "/api/admin/"):
 			adm.ServeHTTP(w, r)
 		case p == "/healthz" || strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/v1beta/") || strings.HasPrefix(p, "/upload/") || strings.HasPrefix(p, "/ws/"):
@@ -175,14 +236,18 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 			ui.ServeHTTP(w, r)
 		}
 	})
+	rootHandler = tel.WrapHTTP(rootHandler)
 
 	return &Server{
-		cfgMgr:   cfgMgr,
-		ledger:   led,
-		affinity: aff,
-		files:    fileMgr,
-		wasm:     wasmMgr,
-		addr:     listenAddr,
+		cfgMgr:    cfgMgr,
+		ledger:    led,
+		filesDB:   ownedFilesDB,
+		affinity:  aff,
+		files:     fileMgr,
+		wasm:      wasmMgr,
+		telemetry: tel,
+		stopBgCh:  stopBgCh,
+		addr:      listenAddr,
 		httpSrv: &http.Server{
 			Addr:              listenAddr,
 			Handler:           rootHandler,
@@ -216,17 +281,30 @@ func (s *Server) Handler() http.Handler {
 	return s.httpSrv.Handler
 }
 
-// Shutdown gracefully stops HTTP traffic and flushes WAL affinity, ledger, files, and wazero.
+// Shutdown gracefully stops HTTP traffic and flushes telemetry, WAL affinity, ledger, files, and wazero.
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.stopBgCh != nil {
+		select {
+		case <-s.stopBgCh:
+		default:
+			close(s.stopBgCh)
+		}
+	}
 	var firstErr error
 	if err := s.httpSrv.Shutdown(ctx); err != nil {
 		firstErr = err
+	}
+	if s.telemetry != nil {
+		_ = s.telemetry.Shutdown(ctx)
 	}
 	if s.wasm != nil {
 		_ = s.wasm.Close(ctx)
 	}
 	if s.files != nil {
 		s.files.Close()
+	}
+	if s.filesDB != nil {
+		_ = s.filesDB.Close()
 	}
 	if s.affinity != nil {
 		s.affinity.Close()

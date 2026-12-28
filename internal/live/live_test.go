@@ -19,7 +19,7 @@ import (
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
-	sdklive "github.com/gemmux/gemmux/sdk/live"
+	sdklive "github.com/gemmux/gemmux-sdk/live"
 )
 
 func TestLiveWebSocketProxyAndProxiedWebRTCGating(t *testing.T) {

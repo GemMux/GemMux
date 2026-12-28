@@ -10,6 +10,7 @@ package affinity
 import (
 	"container/list"
 	"database/sql"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,9 +37,10 @@ type Record struct {
 	ExpiresAt     time.Time `json:"expires_at"`
 }
 
-// Store implements the memory-LRU + async/sync SQLite WAL affinity engine.
+// Store implements the memory-LRU + async/sync SQL (SQLite WAL or PostgreSQL) affinity engine.
 type Store struct {
 	db      *sql.DB
+	dialect string // sqlite | postgres
 	maxSize int
 
 	mu    sync.RWMutex
@@ -58,11 +60,20 @@ type lruEntry struct {
 // New initializes the resource_affinity table in SQLite WAL, preloads unexpired
 // records into memory, and starts the async batch writer goroutine.
 func New(db *sql.DB, maxEntries int) (*Store, error) {
+	return NewWithDialect(db, "sqlite", maxEntries)
+}
+
+// NewWithDialect initializes the resource_affinity store for either "sqlite" or "postgres".
+func NewWithDialect(db *sql.DB, dialect string, maxEntries int) (*Store, error) {
 	if maxEntries <= 0 {
 		maxEntries = 65536
 	}
+	if dialect == "" {
+		dialect = "sqlite"
+	}
 	s := &Store{
 		db:      db,
+		dialect: dialect,
 		maxSize: maxEntries,
 		items:   make(map[string]*list.Element, 1024),
 		lru:     list.New(),
@@ -82,9 +93,32 @@ func New(db *sql.DB, maxEntries int) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) q(query string) string {
+	if s.dialect != "postgres" {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query) + 16)
+	idx := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(idx))
+			idx++
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
+}
+
 func (s *Store) migrate() error {
-	const ddl = `
-CREATE TABLE IF NOT EXISTS resource_affinity (
+	intCol := "INTEGER"
+	if s.dialect == "postgres" {
+		intCol = "BIGINT"
+	}
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS resource_affinity (
 	resource_id TEXT PRIMARY KEY,
 	resource_kind TEXT NOT NULL,
 	upstream_id TEXT NOT NULL,
@@ -94,21 +128,25 @@ CREATE TABLE IF NOT EXISTS resource_affinity (
 	key_id TEXT NOT NULL,
 	location TEXT NOT NULL DEFAULT '',
 	is_background INTEGER NOT NULL DEFAULT 0,
-	expires_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_resource_affinity_exp ON resource_affinity(expires_at);
-`
-	_, err := s.db.Exec(ddl)
-	return err
+	expires_at ` + intCol + ` NOT NULL
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_resource_affinity_exp ON resource_affinity(expires_at)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) preload() error {
 	now := time.Now().UTC().Unix()
-	_, _ = s.db.Exec(`DELETE FROM resource_affinity WHERE expires_at < ?`, now)
+	_, _ = s.db.Exec(s.q(`DELETE FROM resource_affinity WHERE expires_at < ?`), now)
 
 	rows, err := s.db.Query(
-		`SELECT resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at
-		 FROM resource_affinity WHERE expires_at >= ? ORDER BY expires_at DESC LIMIT ?`,
+		s.q(`SELECT resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at
+		 FROM resource_affinity WHERE expires_at >= ? ORDER BY expires_at DESC LIMIT ?`),
 		now, s.maxSize,
 	)
 	if err != nil {
@@ -201,7 +239,7 @@ func (s *Store) Delete(resourceID string) {
 	s.mu.Unlock()
 	if s.db != nil {
 		go func() {
-			_, _ = s.db.Exec(`DELETE FROM resource_affinity WHERE resource_id = ?`, id)
+			_, _ = s.db.Exec(s.q(`DELETE FROM resource_affinity WHERE resource_id = ?`), id)
 		}()
 	}
 }
@@ -299,7 +337,7 @@ func (s *Store) persistOne(r Record) error {
 		bg = 1
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
+		s.q(`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(resource_id) DO UPDATE SET
 		   upstream_id=excluded.upstream_id,
@@ -309,7 +347,7 @@ func (s *Store) persistOne(r Record) error {
 		   key_id=excluded.key_id,
 		   location=excluded.location,
 		   is_background=excluded.is_background,
-		   expires_at=excluded.expires_at`,
+		   expires_at=excluded.expires_at`),
 		r.ResourceID, r.ResourceKind, r.UpstreamID, r.BackendFamily,
 		r.ChannelID, r.ProjectID, r.KeyID, r.Location, bg, r.ExpiresAt.Unix(),
 	)
@@ -322,7 +360,7 @@ func (s *Store) persistBatch(batch []Record) {
 		return
 	}
 	stmt, err := tx.Prepare(
-		`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
+		s.q(`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(resource_id) DO UPDATE SET
 		   upstream_id=excluded.upstream_id,
@@ -332,7 +370,7 @@ func (s *Store) persistBatch(batch []Record) {
 		   key_id=excluded.key_id,
 		   location=excluded.location,
 		   is_background=excluded.is_background,
-		   expires_at=excluded.expires_at`,
+		   expires_at=excluded.expires_at`),
 	)
 	if err != nil {
 		_ = tx.Rollback()

@@ -70,6 +70,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/admin/v1/config/yaml", h.handleGetYAML)
 	h.mux.HandleFunc("PUT /api/admin/v1/config/yaml", h.handlePutYAML)
 	h.mux.HandleFunc("GET /api/admin/v1/pricing", h.handlePricing)
+	h.mux.HandleFunc("POST /api/admin/v1/pricing/sync", h.handlePricingSync)
 	h.mux.HandleFunc("GET /api/admin/v1/usage", h.handleUsage)
 	h.mux.HandleFunc("POST /api/admin/v1/upstreams/fetch-models", h.handleFetchModels)
 	h.mux.HandleFunc("POST /api/admin/v1/models/upsert", h.handleUpsertModel)
@@ -79,6 +80,10 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/admin/v1/live", h.handleLiveStatus)
 	h.mux.HandleFunc("GET /api/admin/v1/plugins", h.handlePluginsStatus)
 	h.mux.HandleFunc("POST /api/admin/v1/plugins/reload", h.handlePluginsReload)
+	h.mux.HandleFunc("GET /api/admin/v1/plugins/registry", h.handlePluginsRegistry)
+	h.mux.HandleFunc("POST /api/admin/v1/plugins/install", h.handlePluginsInstall)
+	h.mux.HandleFunc("POST /api/admin/v1/plugins/toggle", h.handlePluginsToggle)
+	h.mux.HandleFunc("DELETE /api/admin/v1/plugins/{name}", h.handlePluginsDelete)
 	h.mux.HandleFunc("GET /api/admin/v1/desktop/clients", h.handleDesktopClients)
 	h.mux.HandleFunc("POST /api/admin/v1/desktop/inject", h.handleDesktopInject)
 	h.mux.HandleFunc("POST /api/admin/v1/desktop/restore", h.handleDesktopRestore)
@@ -99,6 +104,70 @@ func (h *Handler) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.wasm.Reload(r.Context()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+}
+
+func (h *Handler) handlePluginsRegistry(w http.ResponseWriter, r *http.Request) {
+	if h.wasm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "wasmhost unavailable"})
+		return
+	}
+	idx, err := h.wasm.FetchRegistry(r.Context(), r.URL.Query().Get("url"))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, idx)
+}
+
+func (h *Handler) handlePluginsInstall(w http.ResponseWriter, r *http.Request) {
+	if h.wasm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "wasmhost unavailable"})
+		return
+	}
+	var req wasmhost.InstallRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := h.wasm.InstallFromRegistry(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugin": st, "plugins": h.wasm.Snapshot()})
+}
+
+func (h *Handler) handlePluginsToggle(w http.ResponseWriter, r *http.Request) {
+	if h.wasm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "wasmhost unavailable"})
+		return
+	}
+	var req struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := h.wasm.SetEnabled(r.Context(), req.Name, req.Enabled); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+}
+
+func (h *Handler) handlePluginsDelete(w http.ResponseWriter, r *http.Request) {
+	if h.wasm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "wasmhost unavailable"})
+		return
+	}
+	name := r.PathValue("name")
+	if err := h.wasm.Uninstall(r.Context(), name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
@@ -274,7 +343,34 @@ func (h *Handler) handlePutYAML(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handlePricing(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pricing": h.catalog.AllPricingSpecs(),
+		"pricing":        h.catalog.AllPricingSpecs(),
+		"sync_status":    h.catalog.PricingSyncStatus(),
+		"price_sync_url": h.cfgMgr.Get().Server.PriceSyncURL,
+	})
+}
+
+func (h *Handler) handlePricingSync(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url,omitempty"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req)
+	syncURL := strings.TrimSpace(req.URL)
+	if syncURL == "" {
+		syncURL = strings.TrimSpace(h.cfgMgr.Get().Server.PriceSyncURL)
+	}
+	if syncURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no price_sync_url configured or provided"})
+		return
+	}
+	n, err := h.catalog.SyncRemotePricing(r.Context(), nil, syncURL)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"synced":      n,
+		"sync_status": h.catalog.PricingSyncStatus(),
+		"pricing":     h.catalog.AllPricingSpecs(),
 	})
 }
 

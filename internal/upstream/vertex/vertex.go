@@ -19,7 +19,7 @@ import (
 
 	"github.com/gemmux/gemmux/internal/config"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
-	"github.com/gemmux/gemmux/sdk/vertexnorm"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"

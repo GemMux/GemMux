@@ -30,9 +30,9 @@ import (
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
-	sdkaudio "github.com/gemmux/gemmux/sdk/audio"
-	"github.com/gemmux/gemmux/sdk/resumable"
-	"github.com/gemmux/gemmux/sdk/vertexnorm"
+	sdkaudio "github.com/gemmux/gemmux-sdk/audio"
+	"github.com/gemmux/gemmux-sdk/resumable"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 // Handler serves /v1/audio/transcriptions, /v1/audio/translations, and /v1/audio/speech.

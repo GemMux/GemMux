@@ -3,7 +3,27 @@ server:
   listen: ":8080"
   admin_secret: "gemmux-change-me"
   sqlite_path: "./data/gemmux.db"
+  price_sync_url: ""                # Optional JSON PricingSpec URL for periodic sync
+  price_sync_interval_hours: 24
   request_max_bytes: 104857600 # 100 MiB
+
+# Optional distributed cluster storage (SQLite WAL is the zero-dep default)
+storage:
+  driver: "sqlite"                  # sqlite | postgres
+  postgres_dsn: ""                  # e.g. postgres://user:pass@localhost:5432/gemmux?sslmode=disable
+  redis_url: ""                     # e.g. redis://127.0.0.1:6379/0 (Lua atomic deposit gate)
+  redis_key_prefix: "gemmux:"
+  redis_lease_ttl_sec: 900
+
+# Optional OpenTelemetry tracing/metrics & Prometheus /metrics scrape endpoint
+telemetry:
+  enabled: false
+  service_name: "gemmux"
+  otlp_endpoint: ""                 # e.g. http://127.0.0.1:4318
+  insecure: true
+  sample_ratio: 1.0
+  prometheus_enabled: true
+  prometheus_path: "/metrics"
 
 files:
   temp_dir: "./data/files"
@@ -23,6 +43,7 @@ live:
 
 plugins:
   dir: "./plugins"
+  registry_url: "https://raw.githubusercontent.com/GemMux/gemmux-plugins/main/index.json"
   timeout_ms: 500
   max_memory_pages: 256             # 16 MiB linear memory sandbox cap
   entries: []                       # Auto-discovers *.wasm + optional <name>.json sidecar

@@ -17,7 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 
-	"github.com/gemmux/gemmux/sdk/vertexnorm"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 // IDResolver maps client synthetic response IDs to upstream Google interaction IDs.

@@ -12,7 +12,7 @@ import (
 	cpatranslator "github.com/gemmux/cpa-translator/sdk/translator"
 	"github.com/gemmux/cpa-translator/sdk/translator/builtin"
 
-	"github.com/gemmux/gemmux/sdk/vertexnorm"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 type cpaEngine struct {

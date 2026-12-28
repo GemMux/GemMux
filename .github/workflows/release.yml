@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  goreleaser:
+    name: GoReleaser Zero-CGO Binaries & Homebrew
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    name: Publish Multi-Arch Docker Image (GHCR)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/gemmux/gemmux
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  desktop:
+    name: Build Wails Desktop (${{ matrix.os }})
+    needs: goreleaser
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: darwin/universal
+            artifact: gemmux-desktop-darwin-universal.zip
+          - os: windows-latest
+            platform: windows/amd64
+            artifact: gemmux-desktop-windows-amd64.zip
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            artifact: gemmux-desktop-linux-amd64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Install Linux GTK/WebKit dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Build embedded WebUI
+        working-directory: web
+        run: bun install && bun run build
+      - name: Install Wails CLI & build desktop bundle
+        working-directory: desktop
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@latest
+          wails build -tags desktop -platform ${{ matrix.platform }}
+      - name: Package & upload desktop artifact to release
+        shell: bash
+        run: |
+          mkdir -p dist-desktop
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            tar -czf "dist-desktop/${{ matrix.artifact }}" -C desktop/build/bin .
+          else
+            (cd desktop/build/bin && zip -r "../../../dist-desktop/${{ matrix.artifact }}" .)
+          fi
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist-desktop/*

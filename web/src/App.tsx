@@ -34,6 +34,29 @@ interface WASMPlugin {
   error?: string
 }
 
+interface RegistryPlugin {
+  id: string
+  name: string
+  version: string
+  description: string
+  author?: string
+  license?: string
+  hooks: string[]
+  allow_http: boolean
+  allowed_hosts?: string[]
+  wasm_url: string
+  sha256: string
+  size_bytes?: number
+  installed: boolean
+  update_available: boolean
+}
+
+interface PricingSyncStatus {
+  last_synced_at?: string
+  last_sync_count: number
+  last_sync_error?: string
+}
+
 interface DesktopClient {
   id: string
   name: string
@@ -207,6 +230,12 @@ export default function App() {
   const [liveSessions, setLiveSessions] = useState<LiveSession[]>([])
   const [filesStatus, setFilesStatus] = useState<FilesStatus | null>(null)
   const [wasmPlugins, setWasmPlugins] = useState<WASMPlugin[]>([])
+  const [registryPlugins, setRegistryPlugins] = useState<RegistryPlugin[]>([])
+  const [loadingRegistry, setLoadingRegistry] = useState<boolean>(false)
+  const [installingPlugin, setInstallingPlugin] = useState<string>('')
+  const [pricingSyncStatus, setPricingSyncStatus] = useState<PricingSyncStatus | null>(null)
+  const [pricingSyncURL, setPricingSyncURL] = useState<string>('')
+  const [syncingPricing, setSyncingPricing] = useState<boolean>(false)
   const [desktopClients, setDesktopClients] = useState<DesktopClient[]>([])
   const [yamlText, setYamlText] = useState<string>('')
   const [statusMsg, setStatusMsg] = useState<string>('')
@@ -261,6 +290,10 @@ export default function App() {
         setCfg(await cRes.json())
         const pJson = await pRes.json()
         setPricing(pJson.pricing || [])
+        if (pJson.sync_status) setPricingSyncStatus(pJson.sync_status)
+        if (typeof pJson.price_sync_url === 'string' && !pricingSyncURL) {
+          setPricingSyncURL(pJson.price_sync_url)
+        }
         const uJson = await uRes.json()
         setUsage(uJson.logs || [])
         setYamlText(await yRes.text())
@@ -391,6 +424,90 @@ export default function App() {
       await refreshAll()
     } catch (err) {
       setStatusMsg(`Plugin reload failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const fetchPluginRegistry = async () => {
+    setLoadingRegistry(true)
+    try {
+      const res = await apiFetch('/api/admin/v1/plugins/registry')
+      const data = await res.json()
+      setRegistryPlugins(data.plugins || [])
+      setStatusMsg(`Loaded ${(data.plugins || []).length} plugins from registry`)
+    } catch (err) {
+      setStatusMsg(`Registry fetch failed: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setLoadingRegistry(false)
+    }
+  }
+
+  const installRegistryPlugin = async (rp: RegistryPlugin) => {
+    setInstallingPlugin(rp.id)
+    try {
+      await apiFetch('/api/admin/v1/plugins/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: rp.id,
+          name: rp.name,
+          wasm_url: rp.wasm_url,
+          sha256: rp.sha256,
+          hooks: rp.hooks,
+          allow_http: rp.allow_http,
+          allowed_hosts: rp.allowed_hosts,
+        }),
+      })
+      setStatusMsg(`Installed & SHA-256 verified ${rp.id}.wasm`)
+      await refreshAll()
+      await fetchPluginRegistry()
+    } catch (err) {
+      setStatusMsg(`Install failed: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setInstallingPlugin('')
+    }
+  }
+
+  const togglePluginEnabled = async (p: WASMPlugin) => {
+    const id = p.file.replace(/\.wasm$/i, '')
+    try {
+      await apiFetch('/api/admin/v1/plugins/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: id, enabled: !p.enabled }),
+      })
+      setStatusMsg(`${!p.enabled ? 'Enabled' : 'Disabled'} plugin ${p.name}`)
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Toggle failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const uninstallPlugin = async (p: WASMPlugin) => {
+    const id = p.file.replace(/\.wasm$/i, '')
+    try {
+      await apiFetch(`/api/admin/v1/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      setStatusMsg(`Removed plugin ${p.name}`)
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Uninstall failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const syncRemotePricing = async () => {
+    setSyncingPricing(true)
+    try {
+      const res = await apiFetch('/api/admin/v1/pricing/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: pricingSyncURL }),
+      })
+      const data = await res.json()
+      setStatusMsg(`Synced ${data.synced ?? 0} official pricing specs`)
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Pricing sync failed: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setSyncingPricing(false)
     }
   }
 
@@ -993,7 +1110,36 @@ export default function App() {
             </section>
 
             <section>
-              <h2 className="text-lg font-bold mb-3">Built-in Official Multi-Tier Pricing & Fixed Deposits</h2>
+              <div className="flex flex-wrap items-end justify-between gap-4 mb-3">
+                <div>
+                  <h2 className="text-lg font-bold">Built-in Official Multi-Tier Pricing & Fixed Deposits</h2>
+                  {pricingSyncStatus?.last_synced_at && (
+                    <p className="text-xs font-mono text-teal-700 mt-0.5">
+                      Last remote sync: {pricingSyncStatus.last_synced_at} ({pricingSyncStatus.last_sync_count} specs)
+                    </p>
+                  )}
+                  {pricingSyncStatus?.last_sync_error && (
+                    <p className="text-xs font-mono text-red-700 mt-0.5">
+                      Last sync warning: {pricingSyncStatus.last_sync_error}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    value={pricingSyncURL}
+                    onChange={(e) => setPricingSyncURL(e.target.value)}
+                    placeholder="https://.../pricing.json"
+                    className="border border-slate-300 px-2.5 py-1.5 font-mono text-xs w-64"
+                  />
+                  <button
+                    onClick={() => void syncRemotePricing()}
+                    disabled={syncingPricing}
+                    className="border border-slate-900 px-3 py-1.5 font-mono text-xs hover:bg-slate-900 hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    {syncingPricing ? 'Syncing…' : 'Sync Remote Pricing'}
+                  </button>
+                </div>
+              </div>
               <div className="overflow-x-auto border-t-2 border-b-2 border-slate-900">
                 <table className="w-full text-sm">
                   <thead>
@@ -1141,25 +1287,26 @@ export default function App() {
                       <th className="py-2.5 pr-4">Hooks</th>
                       <th className="py-2.5 pr-4">HTTP Host Call</th>
                       <th className="py-2.5 pr-4">SHA-256</th>
-                      <th className="py-2.5">Status</th>
+                      <th className="py-2.5 pr-4">Status</th>
+                      <th className="py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     {wasmPlugins.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-4 font-mono text-xs text-slate-500">
-                          No .wasm plugins loaded (Fast-Path zero-parse mode 100% active). Build examples in
-                          plugins/examples/.
+                        <td colSpan={6} className="py-4 font-mono text-xs text-slate-500">
+                          No .wasm plugins loaded (Fast-Path zero-parse mode 100% active). Install verified modules
+                          from the Community Registry below or drop custom .wasm files into ./plugins/.
                         </td>
                       </tr>
                     ) : (
                       wasmPlugins.map((p) => (
-                        <tr key={p.name} className="border-b border-slate-200 last:border-0 font-mono text-xs">
+                        <tr key={p.file || p.name} className="border-b border-slate-200 last:border-0 font-mono text-xs">
                           <td className="py-2.5 pr-4 font-semibold text-slate-900">{p.name}</td>
                           <td className="py-2.5 pr-4 text-blue-800">{(p.hooks || []).join(', ')}</td>
                           <td className="py-2.5 pr-4">{p.allow_http ? (p.allowed_hosts || []).join(', ') : 'Denied'}</td>
                           <td className="py-2.5 pr-4 text-slate-500">{p.sha256 ? p.sha256.slice(0, 14) + '…' : '—'}</td>
-                          <td className="py-2.5">
+                          <td className="py-2.5 pr-4">
                             {p.error ? (
                               <span className="text-red-700">{p.error}</span>
                             ) : (
@@ -1168,12 +1315,84 @@ export default function App() {
                               </span>
                             )}
                           </td>
+                          <td className="py-2.5 text-right space-x-2">
+                            <button
+                              onClick={() => void togglePluginEnabled(p)}
+                              className="border border-slate-300 px-2 py-0.5 hover:border-slate-900 cursor-pointer"
+                            >
+                              {p.enabled ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              onClick={() => void uninstallPlugin(p)}
+                              className="text-red-700 hover:underline cursor-pointer"
+                            >
+                              Remove
+                            </button>
+                          </td>
                         </tr>
                       ))
                     )}
                   </tbody>
                 </table>
               </div>
+            </section>
+
+            <section>
+              <div className="flex flex-wrap items-center justify-between gap-4 mb-3">
+                <div>
+                  <h2 className="text-lg font-bold flex items-center gap-2">
+                    <Download className="w-4 h-4 text-blue-700" />
+                    Community WASM Plugin Registry (SHA-256 Verified)
+                  </h2>
+                  <p className="text-sm text-slate-600">
+                    Fetches <code className="font-mono">GemMux/gemmux-plugins</code> index and strictly verifies each
+                    binary&apos;s SHA-256 digest before installing into <code className="font-mono">./plugins/</code>.
+                  </p>
+                </div>
+                <button
+                  onClick={() => void fetchPluginRegistry()}
+                  disabled={loadingRegistry}
+                  className="bg-slate-900 text-white px-3 py-1.5 font-mono text-xs hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                >
+                  {loadingRegistry ? 'Fetching Registry…' : 'Fetch Registry Index'}
+                </button>
+              </div>
+              {registryPlugins.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {registryPlugins.map((rp) => (
+                    <div key={rp.id} className="border border-slate-300 p-4 flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="font-bold text-sm text-slate-900">{rp.name}</span>
+                          <span className="font-mono text-xs text-slate-500">v{rp.version}</span>
+                        </div>
+                        <p className="text-xs text-slate-600 mb-2">{rp.description}</p>
+                        <div className="font-mono text-[11px] text-slate-500 space-y-0.5">
+                          <div>Hooks: {(rp.hooks || []).join(', ')}</div>
+                          <div>SHA-256: {rp.sha256.slice(0, 16)}…</div>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => void installRegistryPlugin(rp)}
+                        disabled={installingPlugin === rp.id || (rp.installed && !rp.update_available)}
+                        className={`w-full py-1.5 font-mono text-xs cursor-pointer ${
+                          rp.installed && !rp.update_available
+                            ? 'border border-teal-300 text-teal-700'
+                            : 'bg-slate-900 text-white hover:bg-blue-700'
+                        }`}
+                      >
+                        {installingPlugin === rp.id
+                          ? 'Verifying SHA-256…'
+                          : rp.update_available
+                            ? 'Update (SHA-256 Verified)'
+                            : rp.installed
+                              ? 'Installed'
+                              : '1-Click Install'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
 
             <section>

@@ -34,8 +34,8 @@ import (
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	"github.com/gemmux/gemmux/pkg/plugin"
-	sdklive "github.com/gemmux/gemmux/sdk/live"
-	"github.com/gemmux/gemmux/sdk/vertexnorm"
+	sdklive "github.com/gemmux/gemmux-sdk/live"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 // ActiveSession summarizes a live WebSocket or WebRTC call for the Admin Dashboard.

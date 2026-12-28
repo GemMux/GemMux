@@ -36,8 +36,8 @@ import (
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
-	"github.com/gemmux/gemmux/sdk/resumable"
-	"github.com/gemmux/gemmux/sdk/vertexnorm"
+	"github.com/gemmux/gemmux-sdk/resumable"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 var (

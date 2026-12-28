@@ -272,10 +272,15 @@ func (m *Manager) Reload(ctx context.Context) error {
 			// Check optional sidecar <name>.json manifest.
 			manifestPath := filepath.Join(cfg.Dir, entry.Name+".json")
 			if rawM, err := os.ReadFile(manifestPath); err == nil {
+				var rawMap map[string]any
+				_ = json.Unmarshal(rawM, &rawMap)
 				var sidecar config.WASMPluginEntry
 				if json.Unmarshal(rawM, &sidecar) == nil {
 					if sidecar.Name != "" {
 						entry.Name = sidecar.Name
+					}
+					if _, hasEnabled := rawMap["enabled"]; hasEnabled {
+						entry.Enabled = sidecar.Enabled
 					}
 					if len(sidecar.Hooks) > 0 {
 						entry.Hooks = sidecar.Hooks
@@ -315,7 +320,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 			hookSet:  make(map[string]bool),
 		}
 		for _, h := range entry.Hooks {
-			cp.hookSet[strings.ToLower(strings.TrimSpace(h))] = true
+			cp.hookSet[normalizeHookName(h)] = true
 		}
 		if len(cp.hookSet) == 0 {
 			cp.hookSet["request_json"] = true

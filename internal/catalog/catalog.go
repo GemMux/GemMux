@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gemmux/gemmux/internal/config"
 )
@@ -80,10 +81,18 @@ type UpstreamModelInfo struct {
 	Methods     []string `json:"supported_methods,omitempty"`
 }
 
+// SyncStatus exposes telemetry for automated & manual remote pricing updates.
+type SyncStatus struct {
+	LastSyncedAt  string `json:"last_synced_at,omitempty"`
+	LastSyncCount int    `json:"last_sync_count"`
+	LastSyncError string `json:"last_sync_error,omitempty"`
+}
+
 // Catalog holds the official built-in + remote-synced pricing table and evaluates model access.
 type Catalog struct {
-	mu      sync.RWMutex
-	pricing map[string]PricingSpec
+	mu         sync.RWMutex
+	pricing    map[string]PricingSpec
+	syncStatus SyncStatus
 }
 
 // New creates a Catalog populated with official December 2026 Google pricing benchmarks.
@@ -517,7 +526,39 @@ func (c *Catalog) AllPricingSpecs() []PricingSpec {
 	return out
 }
 
-// SyncRemotePricing fetches a JSON array of PricingSpec from remoteURL and merges it in-memory.
+// PricingSyncStatus returns the latest remote pricing sync outcome.
+func (c *Catalog) PricingSyncStatus() SyncStatus {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.syncStatus
+}
+
+// ValidatePricingSpec enforces sanity guardrails so malformed remote feeds can never zero out billing.
+func ValidatePricingSpec(s PricingSpec) error {
+	if strings.TrimSpace(s.ModelID) == "" {
+		return errors.New("pricing spec missing model_id")
+	}
+	nums := []float64{
+		s.InputPer1M, s.OutputPer1M, s.AudioInputPer1M,
+		s.CacheReadMult, s.CacheWriteMult, s.FlexMult, s.PriorityMult,
+		s.GroundingPerCall, s.LiveAudioPerMin, s.LiveVideoPerMin, s.LiveStandbyMin, s.DepositUSD,
+	}
+	for _, v := range nums {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("invalid negative/non-finite rate for %s", s.ModelID)
+		}
+	}
+	if s.InputPer1M > 1000 || s.OutputPer1M > 5000 {
+		return fmt.Errorf("anomalous per-1M token rate for %s (input=%.2f output=%.2f)", s.ModelID, s.InputPer1M, s.OutputPer1M)
+	}
+	if s.CacheReadMult > 1.0 {
+		return fmt.Errorf("invalid cache_read_mult %.3f > 1.0 for %s", s.CacheReadMult, s.ModelID)
+	}
+	return nil
+}
+
+// SyncRemotePricing fetches a JSON array (or {"pricing": [...]}) of PricingSpec from remoteURL,
+// validates every entry against sanity guardrails, and merges atomically in-memory.
 func (c *Catalog) SyncRemotePricing(ctx context.Context, client *http.Client, remoteURL string) (int, error) {
 	if strings.TrimSpace(remoteURL) == "" {
 		return 0, nil
@@ -525,35 +566,72 @@ func (c *Catalog) SyncRemotePricing(ctx context.Context, client *http.Client, re
 	if client == nil {
 		client = http.DefaultClient
 	}
+	recordErr := func(err error) (int, error) {
+		c.mu.Lock()
+		c.syncStatus.LastSyncError = err.Error()
+		c.mu.Unlock()
+		return 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remoteURL, nil)
 	if err != nil {
-		return 0, err
+		return recordErr(err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return recordErr(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("remote pricing HTTP %d", resp.StatusCode)
+		return recordErr(fmt.Errorf("remote pricing HTTP %d", resp.StatusCode))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return 0, err
+		return recordErr(err)
 	}
 	var specs []PricingSpec
 	if err := json.Unmarshal(body, &specs); err != nil {
-		return 0, err
-	}
-	c.mu.Lock()
-	for _, s := range specs {
-		if strings.TrimSpace(s.ModelID) == "" {
-			continue
+		var wrapped struct {
+			Pricing []PricingSpec `json:"pricing"`
 		}
+		if wErr := json.Unmarshal(body, &wrapped); wErr != nil || len(wrapped.Pricing) == 0 {
+			return recordErr(fmt.Errorf("decode remote pricing JSON: %w", err))
+		}
+		specs = wrapped.Pricing
+	}
+	if len(specs) == 0 {
+		return recordErr(errors.New("remote pricing payload is empty"))
+	}
+	validated := make([]PricingSpec, 0, len(specs))
+	for _, s := range specs {
+		if err := ValidatePricingSpec(s); err != nil {
+			return recordErr(err)
+		}
+		if s.CacheReadMult == 0 {
+			s.CacheReadMult = 0.05
+		}
+		if s.CacheWriteMult == 0 {
+			s.CacheWriteMult = 1.0
+		}
+		if s.FlexMult == 0 {
+			s.FlexMult = 0.5
+		}
+		if s.PriorityMult == 0 {
+			s.PriorityMult = 1.8
+		}
+		validated = append(validated, s)
+	}
+
+	c.mu.Lock()
+	for _, s := range validated {
 		c.pricing[strings.ToLower(s.ModelID)] = s
 	}
+	c.syncStatus = SyncStatus{
+		LastSyncedAt:  time.Now().UTC().Format(time.RFC3339),
+		LastSyncCount: len(validated),
+		LastSyncError: "",
+	}
 	c.mu.Unlock()
-	return len(specs), nil
+	return len(validated), nil
 }
 
 // FetchAIStudioModels queries Google AI Studio /v1beta/models to let admins selectively onboard models.

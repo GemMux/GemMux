@@ -19,6 +19,8 @@ import (
 // Config is the root configuration persisted in config.yaml.
 type Config struct {
 	Server    ServerConfig    `yaml:"server" json:"server"`
+	Storage   StorageConfig   `yaml:"storage,omitempty" json:"storage,omitempty"`
+	Telemetry TelemetryConfig `yaml:"telemetry,omitempty" json:"telemetry,omitempty"`
 	Files     FilesConfig     `yaml:"files,omitempty" json:"files,omitempty"`
 	Live      LiveConfig      `yaml:"live,omitempty" json:"live,omitempty"`
 	Plugins   PluginsConfig   `yaml:"plugins,omitempty" json:"plugins,omitempty"`
@@ -28,12 +30,34 @@ type Config struct {
 	Overrides OverrideRules   `yaml:"overrides,omitempty" json:"overrides,omitempty"`
 }
 
+// StorageConfig selects between zero-dep local SQLite WAL (default) and
+// multi-replica PostgreSQL + Redis distributed ledger/deposit drivers.
+type StorageConfig struct {
+	Driver           string `yaml:"driver,omitempty" json:"driver,omitempty"`                         // sqlite (default) | postgres
+	PostgresDSN      string `yaml:"postgres_dsn,omitempty" json:"postgres_dsn,omitempty"`             // required when driver=postgres
+	RedisURL         string `yaml:"redis_url,omitempty" json:"redis_url,omitempty"`                   // optional Redis Lua atomic deposit gate
+	RedisKeyPrefix   string `yaml:"redis_key_prefix,omitempty" json:"redis_key_prefix,omitempty"`     // default: gemmux:
+	RedisLeaseTTLSec int    `yaml:"redis_lease_ttl_sec,omitempty" json:"redis_lease_ttl_sec,omitempty"` // default: 900 (15m auto-heal)
+}
+
+// TelemetryConfig controls OpenTelemetry metrics/tracing and Prometheus exposition.
+type TelemetryConfig struct {
+	Enabled           bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	ServiceName       string  `yaml:"service_name,omitempty" json:"service_name,omitempty"`             // default: gemmux
+	OTLPEndpoint      string  `yaml:"otlp_endpoint,omitempty" json:"otlp_endpoint,omitempty"`           // e.g. http://127.0.0.1:4318
+	Insecure          bool    `yaml:"insecure,omitempty" json:"insecure,omitempty"`                     // use HTTP instead of HTTPS for OTLP
+	SampleRatio       float64 `yaml:"sample_ratio,omitempty" json:"sample_ratio,omitempty"`             // default: 1.0
+	PrometheusEnabled *bool   `yaml:"prometheus_enabled,omitempty" json:"prometheus_enabled,omitempty"` // default: true when enabled
+	PrometheusPath    string  `yaml:"prometheus_path,omitempty" json:"prometheus_path,omitempty"`       // default: /metrics
+}
+
 // PluginsConfig controls Track B wazero WASM hot-load plugins.
 type PluginsConfig struct {
-	Dir             string                `yaml:"dir,omitempty" json:"dir,omitempty"`                           // default: ./plugins
-	TimeoutMS       int                   `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`             // default: 500
-	MaxMemoryPages  uint32                `yaml:"max_memory_pages,omitempty" json:"max_memory_pages,omitempty"` // default: 256 (16 MiB)
-	Entries         []WASMPluginEntry     `yaml:"entries,omitempty" json:"entries,omitempty"`
+	Dir            string            `yaml:"dir,omitempty" json:"dir,omitempty"`                           // default: ./plugins
+	RegistryURL    string            `yaml:"registry_url,omitempty" json:"registry_url,omitempty"`         // default: GemMux/gemmux-plugins index.json
+	TimeoutMS      int               `yaml:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`             // default: 500
+	MaxMemoryPages uint32            `yaml:"max_memory_pages,omitempty" json:"max_memory_pages,omitempty"` // default: 256 (16 MiB)
+	Entries        []WASMPluginEntry `yaml:"entries,omitempty" json:"entries,omitempty"`
 }
 
 // WASMPluginEntry configures a hot-loaded .wasm plugin's permissions and settings.
@@ -70,11 +94,12 @@ type LiveConfig struct {
 
 // ServerConfig holds gateway listener, admin auth, and storage settings.
 type ServerConfig struct {
-	Listen          string `yaml:"listen" json:"listen"`
-	AdminSecret     string `yaml:"admin_secret" json:"admin_secret"`
-	SQLitePath      string `yaml:"sqlite_path" json:"sqlite_path"`
-	PriceSyncURL    string `yaml:"price_sync_url,omitempty" json:"price_sync_url,omitempty"`
-	RequestMaxBytes int64  `yaml:"request_max_bytes,omitempty" json:"request_max_bytes,omitempty"`
+	Listen                 string `yaml:"listen" json:"listen"`
+	AdminSecret            string `yaml:"admin_secret" json:"admin_secret"`
+	SQLitePath             string `yaml:"sqlite_path" json:"sqlite_path"`
+	PriceSyncURL           string `yaml:"price_sync_url,omitempty" json:"price_sync_url,omitempty"`
+	PriceSyncIntervalHours int    `yaml:"price_sync_interval_hours,omitempty" json:"price_sync_interval_hours,omitempty"`
+	RequestMaxBytes        int64  `yaml:"request_max_bytes,omitempty" json:"request_max_bytes,omitempty"`
 }
 
 // UpstreamsConfig groups official Google AI Studio and Vertex AI channels.
@@ -237,6 +262,31 @@ func (c *Config) ApplyDefaults() {
 	if c.Server.RequestMaxBytes <= 0 {
 		c.Server.RequestMaxBytes = 100 << 20
 	}
+	if c.Server.PriceSyncIntervalHours <= 0 {
+		c.Server.PriceSyncIntervalHours = 24
+	}
+	if strings.TrimSpace(c.Storage.Driver) == "" {
+		c.Storage.Driver = "sqlite"
+	}
+	c.Storage.Driver = strings.ToLower(strings.TrimSpace(c.Storage.Driver))
+	if strings.TrimSpace(c.Storage.RedisKeyPrefix) == "" {
+		c.Storage.RedisKeyPrefix = "gemmux:"
+	}
+	if c.Storage.RedisLeaseTTLSec <= 0 {
+		c.Storage.RedisLeaseTTLSec = 900
+	}
+	if strings.TrimSpace(c.Telemetry.ServiceName) == "" {
+		c.Telemetry.ServiceName = "gemmux"
+	}
+	if c.Telemetry.SampleRatio <= 0 || c.Telemetry.SampleRatio > 1 {
+		c.Telemetry.SampleRatio = 1.0
+	}
+	if strings.TrimSpace(c.Telemetry.PrometheusPath) == "" {
+		c.Telemetry.PrometheusPath = "/metrics"
+	}
+	if !strings.HasPrefix(c.Telemetry.PrometheusPath, "/") {
+		c.Telemetry.PrometheusPath = "/" + c.Telemetry.PrometheusPath
+	}
 	if strings.TrimSpace(c.Files.TempDir) == "" {
 		c.Files.TempDir = "./data/files"
 	}
@@ -275,6 +325,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if strings.TrimSpace(c.Plugins.Dir) == "" {
 		c.Plugins.Dir = "./plugins"
+	}
+	if strings.TrimSpace(c.Plugins.RegistryURL) == "" {
+		c.Plugins.RegistryURL = "https://raw.githubusercontent.com/GemMux/gemmux-plugins/main/index.json"
 	}
 	if c.Plugins.TimeoutMS <= 0 {
 		c.Plugins.TimeoutMS = 500
@@ -335,6 +388,15 @@ func (c *Config) ApplyDefaults() {
 
 // Validate checks structural invariants before activating or saving a Config.
 func (c *Config) Validate() error {
+	switch c.Storage.Driver {
+	case "", "sqlite":
+	case "postgres":
+		if strings.TrimSpace(c.Storage.PostgresDSN) == "" {
+			return fmt.Errorf("storage.driver=postgres requires storage.postgres_dsn")
+		}
+	default:
+		return fmt.Errorf("unsupported storage.driver %q (expected sqlite or postgres)", c.Storage.Driver)
+	}
 	seenChannels := make(map[string]bool)
 	for _, ch := range c.Upstreams.AIStudio {
 		if strings.TrimSpace(ch.ID) == "" {

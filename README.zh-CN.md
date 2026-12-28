@@ -9,6 +9,7 @@
 
   专为 **Google AI Studio** 与 **Google Cloud Vertex AI** 打造的轻量级、零 CGO、多协议、防天价账单 API 网关。通过零解析 Fast-Path 无损保留 Gemini 4 的 95% 隐式前缀缓存，借助 `GemMux/cpa-translator` 兼容 OpenAI 与 Anthropic 客户端，以固定并发押金实现硬预算熔断，并将嵌入式 React 控制台与零 CGO `wazero` WASM 插件引擎打包为单一可执行文件。
 
+  [![CI](https://github.com/GemMux/GemMux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GemMux/GemMux/actions/workflows/ci.yml)
   [![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](./go.mod)
   [![Zero CGO](https://img.shields.io/badge/Build-CGO__ENABLED%3D0-2563EB)](#快速开始)
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
@@ -26,7 +27,7 @@
 - **55 天全有状态粘性路由与 `thoughtSignature` 体系隔离** — 采用分片内存 LRU + SQLite WAL 持久化（`background: true` 后台任务同步落盘 WAL），完整覆盖 `interactions/{id}`（含 `GET`/`DELETE`/`/cancel`/`:cancel`）、`cachedContents`、`batches`、`voices`、`agents`、`environments` 与 `fileSearchStores`。严格执行同 Project 锁定，并在携带 `thoughtSignature` 时严禁跨 `AI Studio <-> Vertex AI` 体系故障切换。
 - **防天价账单固定押金硬熔断与被动 429 调度** — 放弃高开销本地分词与误伤 Base64 的 `Content-Length/4` 估算，采用无锁分档固定并发押金（`inflight_deposit`）+ `max_concurrency` / `max_bg_concurrency` 闸门 + Google 官方多档计费（`Flex 0.5x` / `Standard 1.0x` / `Priority 1.8x`），后台 Deep Research 押金跨重启持久冻结直至终态；配合纯被动 429 识别（区分 RPM 退避与太平洋午夜 `America/Los_Angeles` RPD 休眠）。
 - **语音伪装、暂存转发 Files 与双代际 Live 实时通道** — `/v1/audio/*` 100% 强制锁定 `mode: verbatim`（`diarization_mode: "none"`），底层接入 `gemini-transcribe-1` 与 `gemini-3.8-flash-tts`；`/upload/v1beta/files` 配备 4 KB 魔数 + 官方 MIME 白名单校验、流式 SHA-256 去重、`singleflight` 并发防击穿懒加载上推（自动补齐 Vertex 必填 `mimeType`）与 48 小时主动 GC + 启动期 GCS Lifecycle 巡检；同时代理 `WSS /v1beta/interactions/live`（`gemini-live-duplex-1`）与 `BidiGenerateContent`，提供 15 秒实消脉冲熔断及代理感知 `:webrtc` / `auth_tokens` 看门狗门控。
-- **双轨插件生态、嵌入式控制台与桌面端伴侣** — 同时提供编译期 Go 原生插件（`pkg/plugin`，6 个生命周期钩子，覆盖二进制与 WebSocket 帧）与零 CGO `wazero` WASM 热加载沙箱（`./plugins/*.wasm`，16 MiB 内存上限、500 ms 超时、主机白名单 `env.gemmux_http_call`、二进制流自动旁路）；内置 React 19 控制台、独立隔离的 Wails 桌面端（`desktop/`），以及 Claude Code、Codex CLI、`gemini-api` CLI 的一键备份/注入/还原器。
+- **双轨插件市场、分布式集群与可观测性** — 同时提供编译期 Go 原生插件（`pkg/plugin`，6 钩子）与零 CGO `wazero` WASM 热加载沙箱（`./plugins/*.wasm`，16 MiB 内存上限、500 ms 超时、白名单出网、二进制流旁路），支持从 [`GemMux/gemmux-plugins`](https://github.com/GemMux/gemmux-plugins) 一键拉取并严格校验 SHA-256 安装；内置可选纯 Go PostgreSQL（`pgx/v5`）+ Redis Lua 原子押金闸门支持多副本集群部署，提供 OpenTelemetry OTLP 链路/指标与 Prometheus `/metrics` 抓取端点，并集成 React 19 控制台、隔离式 Wails 桌面端与一键本地 CLI 配置器。
 
 ```mermaid
 flowchart LR
@@ -115,6 +116,6 @@ cp config.example.yaml config.yaml
 ## 许可证与合规说明
 
 - **主网关项目（`GemMux/GemMux`）**：基于 **[Apache-2.0](./LICENSE)** 开源协议发布（第三方归属声明详见 [`NOTICE`](./NOTICE)）。
-- **独立协议与生态组件**：[`GemMux/cpa-translator`](https://github.com/GemMux/cpa-translator)（自 [`router-for-me/CLIProxyAPI`](https://github.com/router-for-me/CLIProxyAPI) 裁剪的纯 Google 协议转换分支）及计划于 `v1.0` 独立拆出的组件（`GemMux/gemmux-sdk`、`GemMux/gemmux-plugins`）均采用 **MIT** 协议。
+- **独立协议与生态组件**：[`GemMux/cpa-translator`](https://github.com/GemMux/cpa-translator)（自 [`router-for-me/CLIProxyAPI`](https://github.com/router-for-me/CLIProxyAPI) 裁剪的纯 Google 协议转换分支）、[`GemMux/gemmux-sdk`](https://github.com/GemMux/gemmux-sdk)（零依赖 Google 原生协议编解码库）与 [`GemMux/gemmux-plugins`](https://github.com/GemMux/gemmux-plugins)（官方 WASI WASM 插件注册表）均采用 **MIT** 协议。
 
 部署与使用 GemMux 必须严格遵守 [Google AI Studio / Gemini API 服务条款](https://ai.google.dev/gemini-api/terms) 及 [Google Cloud Vertex AI 服务条款](https://cloud.google.com/terms/service-terms)。GemMux 仅面向官方 Google AI Studio API Key 与 Google Cloud Vertex AI Service Account / ADC 设计，不包含任何非官方订阅 OAuth 抓取或违规中转机制。GemMux 为独立开源社区项目，与 Google 无隶属或背书关系。

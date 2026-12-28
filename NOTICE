@@ -17,17 +17,19 @@ Third-Party & Upstream Attributions
    - Used by GemMux's protocol translation bridge (internal/translator/cpa_adapter.go)
      for OpenAI Chat/Responses <-> Gemini/Interactions and Anthropic Messages <-> Gemini.
 
-2. Planned Standalone MIT Components (v1.0)
-   - Stateless Google native wire codecs currently developed under sdk/
-     (vertexnorm, resumable, audio, live) are scheduled to be extracted into the
-     standalone MIT-licensed repository https://github.com/GemMux/gemmux-sdk in v1.0.
-   - Official & community WASM plugins are scheduled to be hosted in the
-     standalone MIT-licensed repository https://github.com/GemMux/gemmux-plugins in v1.0.
+2. Standalone MIT Ecosystem Components (v1.0)
+   - Stateless Google native wire codecs (vertexnorm, resumable, audio, live)
+     are maintained in https://github.com/GemMux/gemmux-sdk (MIT License).
+   - Official & community WASI WASM plugins and SHA-256 registry index are
+     maintained in https://github.com/GemMux/gemmux-plugins (MIT License).
 
 3. Key Direct Go Runtime Dependencies
    - modernc.org/sqlite (BSD-3-Clause) — pure-Go CGO-free SQLite engine
+   - github.com/jackc/pgx/v5 (MIT) — pure-Go PostgreSQL driver (optional cluster mode)
+   - github.com/redis/go-redis/v9 (BSD-2-Clause) — pure-Go Redis client (optional cluster gate)
+   - go.opentelemetry.io/otel (Apache-2.0) — OpenTelemetry tracing & metrics SDK
    - github.com/tetratelabs/wazero (Apache-2.0) — zero-CGO WebAssembly runtime
-   - github.com/coder/websocket (ISC) — RFC 6455 WebSocket transport
+   - github.com/gorilla/websocket (BSD-2-Clause) — RFC 6455 WebSocket transport
    - github.com/fsnotify/fsnotify (BSD-3-Clause) — config hot-reload watcher
    - golang.org/x/net & golang.org/x/oauth2 (BSD-3-Clause) — SOCKS5 & Google OAuth2
    - gopkg.in/yaml.v3 (MIT / Apache-2.0) — YAML configuration parser

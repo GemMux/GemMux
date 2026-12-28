@@ -5,6 +5,7 @@ package ledger
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,10 +13,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
 	"github.com/gemmux/gemmux/internal/catalog"
@@ -90,9 +94,12 @@ type Lease struct {
 	bgBound         atomic.Bool
 }
 
-// Ledger owns the SQLite connection and real-time in-memory spend/deposit counters.
+// Ledger owns the durable SQL connection (SQLite WAL default or PostgreSQL),
+// optional Redis Lua distributed gate, and real-time in-memory spend/deposit counters.
 type Ledger struct {
 	db          *sql.DB
+	dialect     string // sqlite | postgres
+	redisGate   *RedisGate
 	mu          sync.RWMutex
 	scopes      map[string]*scopeCounters
 	bgLeases    sync.Map // interactionID -> *bgDepositState
@@ -109,98 +116,202 @@ type bgDepositState struct {
 	ExpiresAt       time.Time
 }
 
-// Open initializes the SQLite WAL database, migrates tables, and preloads active spend + deposits.
+// Open initializes the default local SQLite WAL ledger.
 func Open(sqlitePath string) (*Ledger, error) {
-	if sqlitePath != ":memory:" {
-		if err := os.MkdirAll(filepath.Dir(sqlitePath), 0o755); err != nil {
-			return nil, fmt.Errorf("mkdir sqlite dir: %w", err)
+	return OpenWithStorage(context.Background(), sqlitePath, config.StorageConfig{Driver: "sqlite"})
+}
+
+// OpenWithStorage initializes either local SQLite WAL (default) or PostgreSQL (pgx/v5)
+// durable storage, and optionally attaches a Redis Lua atomic distributed deposit gate.
+func OpenWithStorage(ctx context.Context, sqlitePath string, storage config.StorageConfig) (*Ledger, error) {
+	dialect := strings.ToLower(strings.TrimSpace(storage.Driver))
+	if dialect == "" {
+		dialect = "sqlite"
+	}
+
+	var db *sql.DB
+	var err error
+	switch dialect {
+	case "sqlite":
+		if sqlitePath != ":memory:" {
+			if err := os.MkdirAll(filepath.Dir(sqlitePath), 0o755); err != nil {
+				return nil, fmt.Errorf("mkdir sqlite dir: %w", err)
+			}
+		}
+		dsn := sqlitePath
+		if sqlitePath != ":memory:" {
+			dsn = sqlitePath + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
+		}
+		db, err = sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite: %w", err)
+		}
+		db.SetMaxOpenConns(1) // Pure-Go SQLite serialized writer avoids SQLITE_BUSY contention.
+	case "postgres":
+		if strings.TrimSpace(storage.PostgresDSN) == "" {
+			return nil, fmt.Errorf("postgres storage driver requires storage.postgres_dsn")
+		}
+		db, err = sql.Open("pgx", storage.PostgresDSN)
+		if err != nil {
+			return nil, fmt.Errorf("open postgres: %w", err)
+		}
+		db.SetMaxOpenConns(25)
+		db.SetMaxIdleConns(5)
+		db.SetConnMaxLifetime(30 * time.Minute)
+		pingCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		if err := db.PingContext(pingCtx); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("ping postgres: %w", err)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported storage driver %q", dialect)
+	}
+
+	var rg *RedisGate
+	if strings.TrimSpace(storage.RedisURL) != "" {
+		rg, err = NewRedisGate(ctx, storage.RedisURL, storage.RedisKeyPrefix, storage.RedisLeaseTTLSec)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
 		}
 	}
-	dsn := sqlitePath
-	if sqlitePath != ":memory:" {
-		dsn = sqlitePath + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
-	}
-	db.SetMaxOpenConns(1) // Pure-Go SQLite serialized writer avoids SQLITE_BUSY contention.
 
 	l := &Ledger{
 		db:          db,
+		dialect:     dialect,
+		redisGate:   rg,
 		scopes:      make(map[string]*scopeCounters),
 		webhookHTTP: &http.Client{Timeout: 8 * time.Second},
 	}
 	if err := l.migrate(); err != nil {
-		_ = db.Close()
+		_ = l.Close()
 		return nil, err
 	}
 	if err := l.preloadCounters(); err != nil {
-		_ = db.Close()
+		_ = l.Close()
 		return nil, err
 	}
 	return l, nil
 }
 
-// DB exposes the shared SQLite handle so internal/affinity can share the same WAL database.
+// Dialect returns the active SQL dialect ("sqlite" or "postgres").
+func (l *Ledger) Dialect() string {
+	if l == nil || l.dialect == "" {
+		return "sqlite"
+	}
+	return l.dialect
+}
+
+// HasRedisGate reports whether distributed Redis Lua atomic gating is active.
+func (l *Ledger) HasRedisGate() bool {
+	return l != nil && l.redisGate != nil
+}
+
+func (l *Ledger) q(query string) string {
+	if l.dialect != "postgres" {
+		return query
+	}
+	return RebindPostgres(query)
+}
+
+// RebindPostgres converts standard '?' positional placeholders to PostgreSQL '$1, $2, ...'.
+func RebindPostgres(query string) string {
+	var b strings.Builder
+	b.Grow(len(query) + 16)
+	idx := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(idx))
+			idx++
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
+}
+
+// DB exposes the shared SQL handle so internal/affinity & internal/files can share it.
 func (l *Ledger) DB() *sql.DB {
 	return l.db
 }
 
-// Close closes the underlying SQLite database.
+// Close closes the underlying SQL database and optional Redis gate.
 func (l *Ledger) Close() error {
-	if l == nil || l.db == nil {
+	if l == nil {
 		return nil
 	}
-	return l.db.Close()
+	var firstErr error
+	if l.redisGate != nil {
+		if err := l.redisGate.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if l.db != nil {
+		if err := l.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (l *Ledger) migrate() error {
-	const ddl = `
-CREATE TABLE IF NOT EXISTS usage_logs (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	idCol := "id INTEGER PRIMARY KEY AUTOINCREMENT"
+	realCol := "REAL"
+	intCol := "INTEGER"
+	if l.dialect == "postgres" {
+		idCol = "id BIGSERIAL PRIMARY KEY"
+		realCol = "DOUBLE PRECISION"
+		intCol = "BIGINT"
+	}
+	stmts := []string{
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS usage_logs (
+	%s,
 	request_id TEXT NOT NULL,
 	token_id TEXT NOT NULL,
 	channel_id TEXT NOT NULL,
 	backend_family TEXT NOT NULL,
 	model TEXT NOT NULL,
 	service_tier TEXT NOT NULL DEFAULT 'standard',
-	prompt_tokens INTEGER NOT NULL DEFAULT 0,
-	cached_tokens INTEGER NOT NULL DEFAULT 0,
-	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-	output_tokens INTEGER NOT NULL DEFAULT 0,
-	thinking_tokens INTEGER NOT NULL DEFAULT 0,
-	grounding_queries INTEGER NOT NULL DEFAULT 0,
-	live_audio_seconds REAL NOT NULL DEFAULT 0,
-	live_video_seconds REAL NOT NULL DEFAULT 0,
-	cost_micro_usd INTEGER NOT NULL DEFAULT 0,
+	prompt_tokens %s NOT NULL DEFAULT 0,
+	cached_tokens %s NOT NULL DEFAULT 0,
+	cache_write_tokens %s NOT NULL DEFAULT 0,
+	output_tokens %s NOT NULL DEFAULT 0,
+	thinking_tokens %s NOT NULL DEFAULT 0,
+	grounding_queries %s NOT NULL DEFAULT 0,
+	live_audio_seconds %s NOT NULL DEFAULT 0,
+	live_video_seconds %s NOT NULL DEFAULT 0,
+	cost_micro_usd %s NOT NULL DEFAULT 0,
 	status_code INTEGER NOT NULL DEFAULT 200,
-	latency_ms INTEGER NOT NULL DEFAULT 0,
-	created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_usage_logs_created_at ON usage_logs(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_usage_logs_channel ON usage_logs(channel_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_usage_logs_token ON usage_logs(token_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS spend_buckets (
+	latency_ms %s NOT NULL DEFAULT 0,
+	created_at %s NOT NULL
+)`, idCol, intCol, intCol, intCol, intCol, intCol, intCol, realCol, realCol, intCol, intCol, intCol),
+		`CREATE INDEX IF NOT EXISTS idx_usage_logs_created_at ON usage_logs(created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_logs_channel ON usage_logs(channel_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_logs_token ON usage_logs(token_id, created_at DESC)`,
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS spend_buckets (
 	scope_key TEXT NOT NULL,
-	period_type TEXT NOT NULL, -- daily | monthly | total
-	period_key TEXT NOT NULL,  -- YYYY-MM-DD | YYYY-MM | all
-	spent_micro_usd INTEGER NOT NULL DEFAULT 0,
+	period_type TEXT NOT NULL,
+	period_key TEXT NOT NULL,
+	spent_micro_usd %s NOT NULL DEFAULT 0,
 	PRIMARY KEY (scope_key, period_type, period_key)
-);
-
-CREATE TABLE IF NOT EXISTS active_background_deposits (
+)`, intCol),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS active_background_deposits (
 	interaction_id TEXT PRIMARY KEY,
 	token_id TEXT NOT NULL,
 	channel_id TEXT NOT NULL,
-	deposit_micro_usd INTEGER NOT NULL,
-	created_at INTEGER NOT NULL,
-	expires_at INTEGER NOT NULL
-);
-`
-	_, err := l.db.Exec(ddl)
-	return err
+	deposit_micro_usd %s NOT NULL,
+	created_at %s NOT NULL,
+	expires_at %s NOT NULL
+)`, intCol, intCol, intCol),
+	}
+	for _, stmt := range stmts {
+		if _, err := l.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate ledger (%s): %w", l.dialect, err)
+		}
+	}
+	return nil
 }
 
 func (l *Ledger) preloadCounters() error {
@@ -209,10 +320,10 @@ func (l *Ledger) preloadCounters() error {
 	monthKey := now.Format("2006-01")
 
 	rows, err := l.db.Query(
-		`SELECT scope_key, period_type, period_key, spent_micro_usd FROM spend_buckets
+		l.q(`SELECT scope_key, period_type, period_key, spent_micro_usd FROM spend_buckets
 		 WHERE (period_type='total')
 		    OR (period_type='monthly' AND period_key=?)
-		    OR (period_type='daily' AND period_key=?)`,
+		    OR (period_type='daily' AND period_key=?)`),
 		monthKey, dayKey,
 	)
 	if err != nil {
@@ -238,7 +349,7 @@ func (l *Ledger) preloadCounters() error {
 	}
 
 	// Restore unexpired background job deposits across restarts.
-	_, _ = l.db.Exec(`DELETE FROM active_background_deposits WHERE expires_at < ?`, now.Unix())
+	_, _ = l.db.Exec(l.q(`DELETE FROM active_background_deposits WHERE expires_at < ?`), now.Unix())
 	bgRows, err := l.db.Query(`SELECT interaction_id, token_id, channel_id, deposit_micro_usd, expires_at FROM active_background_deposits`)
 	if err != nil {
 		return err
@@ -381,7 +492,8 @@ func (sc *scopeCounters) releaseAndSettle(now time.Time, releaseDeposit, actualC
 }
 
 // Reserve acquires a fixed-tier deposit + concurrency slot across both the downstream
-// token and target upstream channel. Always rolls back atomically on failure.
+// token and target upstream channel. When a RedisGate is configured, admission is
+// coordinated atomically across all cluster replicas via Redis Lua scripts.
 func (l *Ledger) Reserve(
 	tokenID, channelID string,
 	depositMicroUSD int64,
@@ -390,16 +502,54 @@ func (l *Ledger) Reserve(
 ) (*Lease, error) {
 	now := time.Now().UTC()
 
+	if l.redisGate != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if tokenID != "" {
+			if err := l.redisGate.TryReserve(ctx, scopeKey("token", tokenID), now, depositMicroUSD, isBackground, tokenBudget); err != nil {
+				return nil, fmt.Errorf("token %s: %w", tokenID, err)
+			}
+		}
+		if channelID != "" {
+			if err := l.redisGate.TryReserve(ctx, scopeKey("channel", channelID), now, depositMicroUSD, isBackground, channelBudget); err != nil {
+				if tokenID != "" {
+					_, _, _, _ = l.redisGate.ReleaseAndSettle(ctx, scopeKey("token", tokenID), now, depositMicroUSD, 0, isBackground, true)
+				}
+				return nil, fmt.Errorf("channel %s: %w", channelID, err)
+			}
+		}
+	}
+
 	var tokScope, chScope *scopeCounters
 	if tokenID != "" {
 		tokScope = l.getOrCreateScope(scopeKey("token", tokenID), now)
-		if err := tokScope.tryReserve(now, depositMicroUSD, isBackground, tokenBudget); err != nil {
+		if l.redisGate != nil {
+			tokScope.mu.Lock()
+			tokScope.rolloverLocked(now)
+			tokScope.inflightDeposit += depositMicroUSD
+			if isBackground {
+				tokScope.inflightBGCount++
+			} else {
+				tokScope.inflightCount++
+			}
+			tokScope.mu.Unlock()
+		} else if err := tokScope.tryReserve(now, depositMicroUSD, isBackground, tokenBudget); err != nil {
 			return nil, fmt.Errorf("token %s: %w", tokenID, err)
 		}
 	}
 	if channelID != "" {
 		chScope = l.getOrCreateScope(scopeKey("channel", channelID), now)
-		if err := chScope.tryReserve(now, depositMicroUSD, isBackground, channelBudget); err != nil {
+		if l.redisGate != nil {
+			chScope.mu.Lock()
+			chScope.rolloverLocked(now)
+			chScope.inflightDeposit += depositMicroUSD
+			if isBackground {
+				chScope.inflightBGCount++
+			} else {
+				chScope.inflightCount++
+			}
+			chScope.mu.Unlock()
+		} else if err := chScope.tryReserve(now, depositMicroUSD, isBackground, channelBudget); err != nil {
 			if tokScope != nil {
 				tokScope.releaseAndSettle(now, depositMicroUSD, 0, isBackground, true)
 			}
@@ -425,6 +575,16 @@ func (ls *Lease) Release() {
 		return
 	}
 	now := time.Now().UTC()
+	if ls.ledger.redisGate != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if ls.tokenID != "" {
+			_, _, _, _ = ls.ledger.redisGate.ReleaseAndSettle(ctx, scopeKey("token", ls.tokenID), now, ls.depositMicroUSD, 0, ls.isBackground, true)
+		}
+		if ls.channelID != "" {
+			_, _, _, _ = ls.ledger.redisGate.ReleaseAndSettle(ctx, scopeKey("channel", ls.channelID), now, ls.depositMicroUSD, 0, ls.isBackground, true)
+		}
+	}
 	if ls.tokenID != "" {
 		sc := ls.ledger.getOrCreateScope(scopeKey("token", ls.tokenID), now)
 		sc.releaseAndSettle(now, ls.depositMicroUSD, 0, ls.isBackground, true)
@@ -476,8 +636,14 @@ func (ls *Lease) KeepForBackgroundJob(interactionID string, ttl time.Duration) e
 	ls.ledger.bgLeases.Store(interactionID, state)
 
 	_, err := ls.ledger.db.Exec(
-		`INSERT OR REPLACE INTO active_background_deposits (interaction_id, token_id, channel_id, deposit_micro_usd, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
+		ls.ledger.q(`INSERT INTO active_background_deposits (interaction_id, token_id, channel_id, deposit_micro_usd, created_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(interaction_id) DO UPDATE SET
+		   token_id = excluded.token_id,
+		   channel_id = excluded.channel_id,
+		   deposit_micro_usd = excluded.deposit_micro_usd,
+		   created_at = excluded.created_at,
+		   expires_at = excluded.expires_at`),
 		interactionID, ls.tokenID, ls.channelID, ls.depositMicroUSD, now.Unix(), exp.Unix(),
 	)
 	return err
@@ -490,7 +656,7 @@ func (l *Ledger) CompleteBackgroundJob(interactionID string, entry UsageLogEntry
 		return false
 	}
 	st := raw.(*bgDepositState)
-	_, _ = l.db.Exec(`DELETE FROM active_background_deposits WHERE interaction_id = ?`, interactionID)
+	_, _ = l.db.Exec(l.q(`DELETE FROM active_background_deposits WHERE interaction_id = ?`), interactionID)
 	l.settleInternal(
 		st.TokenID, st.ChannelID,
 		st.DepositMicroUSD, true, true,
@@ -511,6 +677,13 @@ func (l *Ledger) RecordIncrementalSpend(tokenID, channelID string, deltaMicroUSD
 	if tokenID != "" {
 		sc := l.getOrCreateScope(scopeKey("token", tokenID), now)
 		d, m, tot, dk, mk := sc.releaseAndSettle(now, 0, deltaMicroUSD, false, false)
+		if l.redisGate != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if rd, rm, rt, err := l.redisGate.ReleaseAndSettle(ctx, scopeKey("token", tokenID), now, 0, deltaMicroUSD, false, false); err == nil {
+				d, m, tot = rd, rm, rt
+			}
+			cancel()
+		}
 		l.persistBuckets(scopeKey("token", tokenID), dk, mk, d, m, tot)
 		l.checkWebhooks(sc, "token", tokenID, d, m, tot, tokenBudget)
 		if isOverBudget(d, m, tot, tokenBudget) {
@@ -520,6 +693,13 @@ func (l *Ledger) RecordIncrementalSpend(tokenID, channelID string, deltaMicroUSD
 	if channelID != "" {
 		sc := l.getOrCreateScope(scopeKey("channel", channelID), now)
 		d, m, tot, dk, mk := sc.releaseAndSettle(now, 0, deltaMicroUSD, false, false)
+		if l.redisGate != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if rd, rm, rt, err := l.redisGate.ReleaseAndSettle(ctx, scopeKey("channel", channelID), now, 0, deltaMicroUSD, false, false); err == nil {
+				d, m, tot = rd, rm, rt
+			}
+			cancel()
+		}
 		l.persistBuckets(scopeKey("channel", channelID), dk, mk, d, m, tot)
 		l.checkWebhooks(sc, "channel", channelID, d, m, tot, channelBudget)
 		if isOverBudget(d, m, tot, channelBudget) {
@@ -556,23 +736,37 @@ func (l *Ledger) settleInternal(
 	if tokenID != "" {
 		sc := l.getOrCreateScope(scopeKey("token", tokenID), now)
 		d, m, tot, dk, mk := sc.releaseAndSettle(now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot)
+		if l.redisGate != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if rd, rm, rt, err := l.redisGate.ReleaseAndSettle(ctx, scopeKey("token", tokenID), now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot); err == nil {
+				d, m, tot = rd, rm, rt
+			}
+			cancel()
+		}
 		l.persistBuckets(scopeKey("token", tokenID), dk, mk, d, m, tot)
 		l.checkWebhooks(sc, "token", tokenID, d, m, tot, tokenBudget)
 	}
 	if channelID != "" {
 		sc := l.getOrCreateScope(scopeKey("channel", channelID), now)
 		d, m, tot, dk, mk := sc.releaseAndSettle(now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot)
+		if l.redisGate != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if rd, rm, rt, err := l.redisGate.ReleaseAndSettle(ctx, scopeKey("channel", channelID), now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot); err == nil {
+				d, m, tot = rd, rm, rt
+			}
+			cancel()
+		}
 		l.persistBuckets(scopeKey("channel", channelID), dk, mk, d, m, tot)
 		l.checkWebhooks(sc, "channel", channelID, d, m, tot, channelBudget)
 	}
 
 	_, _ = l.db.Exec(
-		`INSERT INTO usage_logs (
+		l.q(`INSERT INTO usage_logs (
 			request_id, token_id, channel_id, backend_family, model, service_tier,
 			prompt_tokens, cached_tokens, cache_write_tokens, output_tokens, thinking_tokens,
 			grounding_queries, live_audio_seconds, live_video_seconds, cost_micro_usd,
 			status_code, latency_ms, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		entry.RequestID, entry.TokenID, entry.ChannelID, entry.BackendFamily, entry.Model, entry.ServiceTier,
 		entry.PromptTokens, entry.CachedTokens, entry.CacheWriteTokens, entry.OutputTokens, entry.ThinkingTokens,
 		entry.GroundingQueries, entry.LiveAudioSeconds, entry.LiveVideoSeconds, entry.CostMicroUSD,
@@ -585,9 +779,9 @@ func (l *Ledger) persistBuckets(sKey, dayKey, monthKey string, daily, monthly, t
 	if err != nil {
 		return
 	}
-	const q = `INSERT INTO spend_buckets (scope_key, period_type, period_key, spent_micro_usd)
+	q := l.q(`INSERT INTO spend_buckets (scope_key, period_type, period_key, spent_micro_usd)
 	           VALUES (?, ?, ?, ?)
-	           ON CONFLICT(scope_key, period_type, period_key) DO UPDATE SET spent_micro_usd = excluded.spent_micro_usd`
+	           ON CONFLICT(scope_key, period_type, period_key) DO UPDATE SET spent_micro_usd = excluded.spent_micro_usd`)
 	_, _ = tx.Exec(q, sKey, "daily", dayKey, daily)
 	_, _ = tx.Exec(q, sKey, "monthly", monthKey, monthly)
 	_, _ = tx.Exec(q, sKey, "total", "all", total)
@@ -728,11 +922,11 @@ func (l *Ledger) RecentUsage(limit int) ([]UsageLogEntry, error) {
 		limit = 100
 	}
 	rows, err := l.db.Query(
-		`SELECT id, request_id, token_id, channel_id, backend_family, model, service_tier,
+		l.q(`SELECT id, request_id, token_id, channel_id, backend_family, model, service_tier,
 		        prompt_tokens, cached_tokens, cache_write_tokens, output_tokens, thinking_tokens,
 		        grounding_queries, live_audio_seconds, live_video_seconds, cost_micro_usd,
 		        status_code, latency_ms, created_at
-		 FROM usage_logs ORDER BY id DESC LIMIT ?`, limit,
+		 FROM usage_logs ORDER BY id DESC LIMIT ?`), limit,
 	)
 	if err != nil {
 		return nil, err

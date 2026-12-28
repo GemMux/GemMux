@@ -31,12 +31,13 @@ import (
 	"github.com/gemmux/gemmux/internal/live"
 	"github.com/gemmux/gemmux/internal/override"
 	"github.com/gemmux/gemmux/internal/scheduler"
+	"github.com/gemmux/gemmux/internal/telemetry"
 	"github.com/gemmux/gemmux/internal/translator"
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	"github.com/gemmux/gemmux/pkg/plugin"
-	sdklive "github.com/gemmux/gemmux/sdk/live"
-	"github.com/gemmux/gemmux/sdk/vertexnorm"
+	sdklive "github.com/gemmux/gemmux-sdk/live"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 var bodyBufPool = sync.Pool{
@@ -60,6 +61,7 @@ type Gateway struct {
 	files      *files.Manager
 	audio      *audio.Handler
 	live       *live.Handler
+	telemetry  *telemetry.Provider
 }
 
 // Deps bundles the gateway dependencies.
@@ -76,6 +78,7 @@ type Deps struct {
 	Files      *files.Manager
 	Audio      *audio.Handler
 	Live       *live.Handler
+	Telemetry  *telemetry.Provider
 }
 
 // New constructs the data-plane Gateway.
@@ -99,6 +102,7 @@ func New(d Deps) *Gateway {
 		files:      d.Files,
 		audio:      d.Audio,
 		live:       d.Live,
+		telemetry:  d.Telemetry,
 	}
 }
 
@@ -861,6 +865,14 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 			_ = resp.Body.Close()
 			lease.Release()
 			g.scheduler.ReportFailure(cand, resp.StatusCode, resp.Header, errBody)
+			if resp.StatusCode == http.StatusTooManyRequests && g.telemetry != nil {
+				kind := "rpm"
+				lower := strings.ToLower(string(errBody))
+				if strings.Contains(lower, "perday") || strings.Contains(lower, "daily") || strings.Contains(lower, "rpd") {
+					kind = "rpd"
+				}
+				g.telemetry.Record429(r.Context(), cand.BackendFamily, cand.ChannelID, kind)
+			}
 			lastStatus = resp.StatusCode
 			lastBody = errBody
 			continue
@@ -1063,6 +1075,21 @@ func (g *Gateway) handleSuccessResponse(
 		lease.Settle(entry)
 		g.plugins.NotifyUsageSettled(r.Context(), toPluginUsage(entry, time.Since(startTime)))
 	}
+	if g.telemetry != nil {
+		g.telemetry.RecordRequest(r.Context(), telemetry.RequestObservation{
+			Protocol:       string(p.clientProto),
+			Model:          upstreamModel,
+			BackendFamily:  cand.BackendFamily,
+			StatusCode:     resp.StatusCode,
+			Latency:        time.Since(startTime),
+			FastPath:       p.clientProto == p.upstreamProto && !p.isOpenAICloud && !g.plugins.HasJSONMutationHook(),
+			PromptTokens:   usage.PromptTokens,
+			CachedTokens:   usage.CachedTokens,
+			OutputTokens:   usage.OutputTokens,
+			ThinkingTokens: usage.ThinkingTokens,
+			CostUSD:        catalog.MicroToUSD(costMicro),
+		})
+	}
 }
 
 func (g *Gateway) streamSSEResponse(
@@ -1211,6 +1238,21 @@ func (g *Gateway) streamSSEResponse(
 		}
 		lease.Settle(entry)
 		g.plugins.NotifyUsageSettled(r.Context(), toPluginUsage(entry, time.Since(startTime)))
+	}
+	if g.telemetry != nil {
+		g.telemetry.RecordRequest(r.Context(), telemetry.RequestObservation{
+			Protocol:       string(p.clientProto),
+			Model:          upstreamModel,
+			BackendFamily:  cand.BackendFamily,
+			StatusCode:     resp.StatusCode,
+			Latency:        time.Since(startTime),
+			FastPath:       p.clientProto == p.upstreamProto && !p.isOpenAICloud && !g.plugins.HasJSONMutationHook(),
+			PromptTokens:   aggUsage.PromptTokens,
+			CachedTokens:   aggUsage.CachedTokens,
+			OutputTokens:   aggUsage.OutputTokens,
+			ThinkingTokens: aggUsage.ThinkingTokens,
+			CostUSD:        catalog.MicroToUSD(costMicro),
+		})
 	}
 }
 
