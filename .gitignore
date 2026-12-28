@@ -24,6 +24,12 @@ plugins/*.wasm
 web/node_modules/
 web/dist/
 web/.vite/
+web/wailsjs/
+
+# Wails Desktop generated build files (keep desktop/build/appicon.png tracked)
+desktop/build/bin/
+desktop/build/darwin/
+desktop/build/windows/
 
 # OS & Editor
 .DS_Store
