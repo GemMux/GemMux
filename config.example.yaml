@@ -1,11 +1,13 @@
 # GemMux declarative configuration (hot-reloaded via fsnotify)
 server:
   listen: ":8080"
+  # Supports ${ENV_VAR} and file:///path/to/secret expansion (preserved on WebUI save)
   admin_secret: "gemmux-change-me"
   sqlite_path: "./data/gemmux.db"
   price_sync_url: ""                # Optional JSON PricingSpec URL for periodic sync
   price_sync_interval_hours: 24
-  request_max_bytes: 104857600 # 100 MiB
+  request_max_bytes: 104857600      # 100 MiB general JSON request limit
+  decisions_max_bytes: 115343360    # 110 MiB independent limit for /v1beta/decisions
 
 # Optional distributed cluster storage (SQLite WAL is the zero-dep default)
 storage:
@@ -59,9 +61,11 @@ upstreams:
       base_url: "https://generativelanguage.googleapis.com"
       # Optional SOCKS5 or HTTP(S) proxy
       proxy_url: ""
+      # Optional Day-0 pass-through for newly released models on AI Studio ONLY (never spills to Vertex)
+      allow_unlisted_models: false
       keys:
         - id: "free-key-1"
-          api_key: "AIzaSy-REPLACE-ME"
+          api_key: "AIzaSy-REPLACE-ME" # Or "${GEMINI_AISTUDIO_KEY}" / "file:///run/secrets/aistudio_key"
           project_id: "aistudio-proj-1"
           tier: "free"
           enabled: true
@@ -73,8 +77,13 @@ upstreams:
       priority: 2 # P2 fallback
       weight: 1
       project_id: "my-gcp-project"
-      default_location: "global" # transcribe models auto-switch to "us"
+      default_location: "global" # transcribe & decision-2 auto-switch to "us"/"eu"
       gcs_bucket: "my-gemmux-tmp-bucket"
+      # Optional per-region GCS staging buckets for multi-region Vertex residency
+      gcs_buckets:
+        global: "my-gemmux-tmp-bucket"
+        us: "my-gemmux-tmp-us"
+        eu: "my-gemmux-tmp-eu"
       # Vertex intentionally uses official googleapis.com endpoints; use proxy_url if needed
       proxy_url: ""
       auth_type: "service_account" # service_account | adc | express
@@ -109,8 +118,29 @@ models:
   - id: "gemini-3.8-flash-tts"
     upstream_model: "gemini-3.8-flash-tts"
     enabled: true
+  - id: "gemini-3.8-flash-lite-tts"
+    upstream_model: "gemini-3.8-flash-lite-tts"
+    enabled: true
   - id: "gemini-live-duplex-1"
     upstream_model: "gemini-live-duplex-1"
+    enabled: true
+  - id: "gemini-4-live-translate"
+    upstream_model: "gemini-4-live-translate"
+    enabled: true
+  - id: "gemini-decision-2"
+    upstream_model: "gemini-decision-2"
+    enabled: true
+  - id: "gemini-omni-1.2-flash"
+    upstream_model: "gemini-omni-1.2-flash"
+    enabled: true
+  - id: "gemini-embedding-2"
+    upstream_model: "gemini-embedding-2"
+    enabled: true
+  - id: "lyria-4"
+    upstream_model: "lyria-4"
+    enabled: true
+  - id: "genie-4"
+    upstream_model: "genie-4"
     enabled: true
   - id: "whisper-1"
     upstream_model: "gemini-transcribe-1"
@@ -136,6 +166,7 @@ tokens:
     key: "gm-sk-local-dev"
     enabled: true
     allowed_models: [] # empty = all enabled models
+    pinned_upstream: "" # optional: lock this token to a specific upstream channel ID
     budget:
       daily_usd: 10.0
       max_concurrency: 10

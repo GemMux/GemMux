@@ -100,6 +100,7 @@ type ServerConfig struct {
 	PriceSyncURL           string `yaml:"price_sync_url,omitempty" json:"price_sync_url,omitempty"`
 	PriceSyncIntervalHours int    `yaml:"price_sync_interval_hours,omitempty" json:"price_sync_interval_hours,omitempty"`
 	RequestMaxBytes        int64  `yaml:"request_max_bytes,omitempty" json:"request_max_bytes,omitempty"`
+	DecisionsMaxBytes      int64  `yaml:"decisions_max_bytes,omitempty" json:"decisions_max_bytes,omitempty"` // default: 110 MiB for /v1beta/decisions
 }
 
 // UpstreamsConfig groups official Google AI Studio and Vertex AI channels.
@@ -112,17 +113,18 @@ type UpstreamsConfig struct {
 // Supports both custom base_url (for reverse proxies in restricted networks)
 // and SOCKS5/HTTP(S) proxy_url.
 type AIStudioChannel struct {
-	ID        string           `yaml:"id" json:"id"`
-	Name      string           `yaml:"name" json:"name"`
-	Enabled   bool             `yaml:"enabled" json:"enabled"`
-	Priority  int              `yaml:"priority" json:"priority"` // Lower = preferred (0=Free, 1=Paid)
-	Weight    int              `yaml:"weight" json:"weight"`
-	BaseURL   string           `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	ProxyURL  string           `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
-	Keys      []AIStudioKey    `yaml:"keys" json:"keys"`
-	Models    []string         `yaml:"models,omitempty" json:"models,omitempty"`
-	Budget    BudgetConfig     `yaml:"budget,omitempty" json:"budget,omitempty"`
-	Overrides OverrideRules    `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+	ID                  string        `yaml:"id" json:"id"`
+	Name                string        `yaml:"name" json:"name"`
+	Enabled             bool          `yaml:"enabled" json:"enabled"`
+	Priority            int           `yaml:"priority" json:"priority"` // Lower = preferred (0=Free, 1=Paid)
+	Weight              int           `yaml:"weight" json:"weight"`
+	AllowUnlistedModels bool          `yaml:"allow_unlisted_models,omitempty" json:"allow_unlisted_models,omitempty"` // Optional Day-0 pass-through on AI Studio free/dev pools
+	BaseURL             string        `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	ProxyURL            string        `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
+	Keys                []AIStudioKey `yaml:"keys" json:"keys"`
+	Models              []string      `yaml:"models,omitempty" json:"models,omitempty"`
+	Budget              BudgetConfig  `yaml:"budget,omitempty" json:"budget,omitempty"`
+	Overrides           OverrideRules `yaml:"overrides,omitempty" json:"overrides,omitempty"`
 }
 
 // AIStudioKey represents one API key inside an AI Studio channel pool.
@@ -138,22 +140,48 @@ type AIStudioKey struct {
 // Intentionally does NOT allow base_url overrides (uses official regional googleapis.com endpoints)
 // and supports unified SOCKS5/HTTP(S) proxy_url for inference, OAuth2 token exchange, and GCS.
 type VertexChannel struct {
-	ID              string        `yaml:"id" json:"id"`
-	Name            string        `yaml:"name" json:"name"`
-	Enabled         bool          `yaml:"enabled" json:"enabled"`
-	Priority        int           `yaml:"priority" json:"priority"` // Typically >= 2
-	Weight          int           `yaml:"weight" json:"weight"`
-	ProjectID       string        `yaml:"project_id" json:"project_id"`
-	DefaultLocation string        `yaml:"default_location,omitempty" json:"default_location,omitempty"` // default: global
-	GCSBucket       string        `yaml:"gcs_bucket,omitempty" json:"gcs_bucket,omitempty"`
-	ProxyURL        string        `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
-	AuthType        string        `yaml:"auth_type" json:"auth_type"` // service_account | adc | express
-	CredentialsFile string        `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
-	CredentialsJSON string        `yaml:"credentials_json,omitempty" json:"credentials_json,omitempty"`
-	ExpressAPIKey   string        `yaml:"express_api_key,omitempty" json:"express_api_key,omitempty"`
-	Models          []string      `yaml:"models,omitempty" json:"models,omitempty"`
-	Budget          BudgetConfig  `yaml:"budget,omitempty" json:"budget,omitempty"`
-	Overrides       OverrideRules `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+	ID              string            `yaml:"id" json:"id"`
+	Name            string            `yaml:"name" json:"name"`
+	Enabled         bool              `yaml:"enabled" json:"enabled"`
+	Priority        int               `yaml:"priority" json:"priority"` // Typically >= 2
+	Weight          int               `yaml:"weight" json:"weight"`
+	ProjectID       string            `yaml:"project_id" json:"project_id"`
+	DefaultLocation string            `yaml:"default_location,omitempty" json:"default_location,omitempty"` // default: global
+	GCSBucket       string            `yaml:"gcs_bucket,omitempty" json:"gcs_bucket,omitempty"`
+	GCSBuckets      map[string]string `yaml:"gcs_buckets,omitempty" json:"gcs_buckets,omitempty"` // Multi-region buckets: global/us/eu -> bucket
+	ProxyURL        string            `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
+	AuthType        string            `yaml:"auth_type" json:"auth_type"` // service_account | adc | express
+	CredentialsFile string            `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
+	CredentialsJSON string            `yaml:"credentials_json,omitempty" json:"credentials_json,omitempty"`
+	ExpressAPIKey   string            `yaml:"express_api_key,omitempty" json:"express_api_key,omitempty"`
+	Models          []string          `yaml:"models,omitempty" json:"models,omitempty"`
+	Budget          BudgetConfig      `yaml:"budget,omitempty" json:"budget,omitempty"`
+	Overrides       OverrideRules     `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+}
+
+// BucketForLocation resolves the matching multi-region GCS bucket (us/eu/global)
+// with fallback to the legacy single gcs_bucket field.
+func (v VertexChannel) BucketForLocation(loc string) string {
+	norm := strings.ToLower(strings.TrimSpace(loc))
+	if len(v.GCSBuckets) > 0 {
+		if b := strings.TrimSpace(v.GCSBuckets[norm]); b != "" {
+			return b
+		}
+		if strings.HasPrefix(norm, "us") {
+			if b := strings.TrimSpace(v.GCSBuckets["us"]); b != "" {
+				return b
+			}
+		}
+		if strings.HasPrefix(norm, "europe") || strings.HasPrefix(norm, "eu") {
+			if b := strings.TrimSpace(v.GCSBuckets["eu"]); b != "" {
+				return b
+			}
+		}
+		if b := strings.TrimSpace(v.GCSBuckets["global"]); b != "" {
+			return b
+		}
+	}
+	return strings.TrimSpace(v.GCSBucket)
 }
 
 // BudgetConfig defines hard spend caps, concurrency caps, and alert webhooks.
@@ -199,13 +227,14 @@ type PricingOverride struct {
 
 // ClientToken represents a downstream issued API key with scoped permissions.
 type ClientToken struct {
-	ID            string        `yaml:"id" json:"id"`
-	Name          string        `yaml:"name" json:"name"`
-	Key           string        `yaml:"key" json:"key"`
-	Enabled       bool          `yaml:"enabled" json:"enabled"`
-	AllowedModels []string      `yaml:"allowed_models,omitempty" json:"allowed_models,omitempty"` // empty = all enabled models
-	Budget        BudgetConfig  `yaml:"budget,omitempty" json:"budget,omitempty"`
-	Overrides     OverrideRules `yaml:"overrides,omitempty" json:"overrides,omitempty"`
+	ID             string        `yaml:"id" json:"id"`
+	Name           string        `yaml:"name" json:"name"`
+	Key            string        `yaml:"key" json:"key"`
+	Enabled        bool          `yaml:"enabled" json:"enabled"`
+	AllowedModels  []string      `yaml:"allowed_models,omitempty" json:"allowed_models,omitempty"`   // empty = all enabled models
+	PinnedUpstream string        `yaml:"pinned_upstream,omitempty" json:"pinned_upstream,omitempty"` // optional fixed upstream channel ID (e.g. for fileSearchStores/environments)
+	Budget         BudgetConfig  `yaml:"budget,omitempty" json:"budget,omitempty"`
+	Overrides      OverrideRules `yaml:"overrides,omitempty" json:"overrides,omitempty"`
 }
 
 // OverrideRules configures JSONPath / dot-path parameter governance.
@@ -261,6 +290,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Server.RequestMaxBytes <= 0 {
 		c.Server.RequestMaxBytes = 100 << 20
+	}
+	if c.Server.DecisionsMaxBytes <= 0 {
+		c.Server.DecisionsMaxBytes = 110 << 20 // 110 MiB for /v1beta/decisions
 	}
 	if c.Server.PriceSyncIntervalHours <= 0 {
 		c.Server.PriceSyncIntervalHours = 24
@@ -448,13 +480,14 @@ func (c *Config) Clone() (*Config, error) {
 
 // Manager holds the live atomic Config snapshot and coordinates fsnotify hot-reload + atomic saves.
 type Manager struct {
-	path      string
-	current   atomic.Pointer[Config]
-	writeMu   sync.Mutex
-	subMu     sync.RWMutex
-	listeners []func(*Config)
-	watcher   *fsnotify.Watcher
-	stopCh    chan struct{}
+	path         string
+	current      atomic.Pointer[Config]
+	writeMu      sync.Mutex
+	lastFileHash string // Suppresses fsnotify self-write reload loops
+	subMu        sync.RWMutex
+	listeners    []func(*Config)
+	watcher      *fsnotify.Watcher
+	stopCh       chan struct{}
 }
 
 // LoadOrCreate reads path from disk (or writes DefaultConfig if missing) and returns a Manager.
@@ -464,27 +497,38 @@ func LoadOrCreate(path string) (*Manager, error) {
 		return nil, err
 	}
 	var cfg *Config
+	var rawOnDisk []byte
 	if _, statErr := os.Stat(absPath); os.IsNotExist(statErr) {
 		cfg = DefaultConfig()
 		cfg.ApplyDefaults()
-		if err := atomicWriteYAML(absPath, cfg); err != nil {
+		rawOnDisk, err = yaml.Marshal(cfg)
+		if err != nil {
+			return nil, err
+		}
+		if err := atomicWriteBytes(absPath, rawOnDisk); err != nil {
 			return nil, fmt.Errorf("create default config: %w", err)
 		}
+		cfg.expandSecrets()
 	} else {
-		cfg, err = ReadFile(absPath)
+		rawOnDisk, err = os.ReadFile(absPath)
+		if err != nil {
+			return nil, err
+		}
+		cfg, err = ParseYAML(rawOnDisk)
 		if err != nil {
 			return nil, err
 		}
 	}
 	m := &Manager{
-		path:   absPath,
-		stopCh: make(chan struct{}),
+		path:         absPath,
+		lastFileHash: sha256Hex(rawOnDisk),
+		stopCh:       make(chan struct{}),
 	}
 	m.current.Store(cfg)
 	return m, nil
 }
 
-// ReadFile parses, normalizes, and validates a YAML config file.
+// ReadFile parses, normalizes, expands ${ENV_VAR}/file:// secrets, and validates a YAML config file.
 func ReadFile(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -493,12 +537,13 @@ func ReadFile(path string) (*Config, error) {
 	return ParseYAML(raw)
 }
 
-// ParseYAML parses, normalizes, and validates YAML bytes.
+// ParseYAML parses, normalizes, expands ${ENV_VAR}/file:// secrets, and validates YAML bytes.
 func ParseYAML(raw []byte) (*Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config yaml: %w", err)
 	}
+	cfg.expandSecrets()
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("validate config: %w", err)
@@ -550,9 +595,15 @@ func (m *Manager) Update(mutator func(*Config) error) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	if err := atomicWriteYAML(m.path, next); err != nil {
+	existingRaw, _ := os.ReadFile(m.path)
+	mergedRaw, err := mergePreservingYAMLNode(existingRaw, next)
+	if err != nil {
 		return err
 	}
+	if err := atomicWriteBytes(m.path, mergedRaw); err != nil {
+		return err
+	}
+	m.lastFileHash = sha256Hex(mergedRaw)
 	m.current.Store(next)
 	m.notify(next)
 	return nil
@@ -570,6 +621,7 @@ func (m *Manager) ReplaceRawYAML(raw []byte) error {
 	if err := atomicWriteBytes(m.path, raw); err != nil {
 		return err
 	}
+	m.lastFileHash = sha256Hex(raw)
 	m.current.Store(next)
 	m.notify(next)
 	return nil
@@ -613,7 +665,21 @@ func (m *Manager) StartWatch(onErr func(error)) error {
 				}
 				debounce = time.AfterFunc(150*time.Millisecond, func() {
 					m.writeMu.Lock()
-					cfg, err := ReadFile(m.path)
+					raw, readErr := os.ReadFile(m.path)
+					if readErr != nil {
+						m.writeMu.Unlock()
+						if onErr != nil {
+							onErr(readErr)
+						}
+						return
+					}
+					h := sha256Hex(raw)
+					if h == m.lastFileHash {
+						// Self-write or no-op save; suppress reload loop.
+						m.writeMu.Unlock()
+						return
+					}
+					cfg, err := ParseYAML(raw)
 					if err != nil {
 						m.writeMu.Unlock()
 						if onErr != nil {
@@ -621,6 +687,7 @@ func (m *Manager) StartWatch(onErr func(error)) error {
 						}
 						return
 					}
+					m.lastFileHash = h
 					m.current.Store(cfg)
 					m.writeMu.Unlock()
 					m.notify(cfg)

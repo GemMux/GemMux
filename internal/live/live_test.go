@@ -121,3 +121,87 @@ func TestLiveWebSocketProxyAndProxiedWebRTCGating(t *testing.T) {
 		t.Fatalf("expected 422 gating WebRTC on proxied channel, got %d: %s", recRTC.Code, recRTC.Body.String())
 	}
 }
+
+func TestLiveUnexpectedClientDisconnectSendsInteractionComplete(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	completeCh := make(chan string, 1)
+
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		mt, _, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = c.WriteMessage(mt, []byte(`{"type":"interaction.start","interaction":{"id":"v1_genie4_sess_99"}}`))
+		for {
+			_, msg, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if strings.Contains(string(msg), "interaction.complete") {
+				select {
+				case completeCh <- string(msg):
+				default:
+				}
+				return
+			}
+		}
+	}))
+	defer mockUp.Close()
+
+	dir := t.TempDir()
+	cfgMgr, _ := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	_ = cfgMgr.Update(func(c *config.Config) error {
+		c.Server.SQLitePath = filepath.Join(dir, "gemmux.db")
+		c.Models = append(c.Models, config.ModelConfig{
+			ID: "genie-4", UpstreamModel: "genie-4", Enabled: true,
+		})
+		c.Upstreams.AIStudio = []config.AIStudioChannel{{
+			ID: "ais-genie", Enabled: true, Priority: 0, BaseURL: mockUp.URL,
+			Keys: []config.AIStudioKey{{ID: "k1", APIKey: "secret-up", ProjectID: "p1", Tier: "paid", Enabled: true}},
+		}}
+		return nil
+	})
+
+	led, _ := ledger.Open(cfgMgr.Get().Server.SQLitePath)
+	defer led.Close()
+	aff, _ := affinity.New(led.DB(), 64)
+	defer aff.Close()
+	pool := proxy.NewPool()
+	h := New(cfgMgr, catalog.New(), aff, scheduler.New(), led, aistudio.New(pool), vertex.New(pool), nil)
+
+	tok := &cfgMgr.Get().Tokens[0]
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.HandleWebSocket(w, r, cfgMgr.Get(), tok, sdklive.ModeLiveInteractions)
+	}))
+	defer proxySrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + "/v1beta/interactions/live"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial gemmux ws: %v", err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"model":"genie-4"}`)); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("read start event: %v", err)
+	}
+
+	// Abruptly close client connection without sending interaction.complete.
+	_ = conn.Close()
+
+	select {
+	case frame := <-completeCh:
+		if !strings.Contains(frame, "v1_genie4_sess_99") {
+			t.Fatalf("expected interaction.complete to include interaction id v1_genie4_sess_99, got %s", frame)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for proactive upstream interaction.complete on client disconnect")
+	}
+}

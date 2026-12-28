@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gemmux/gemmux/internal/config"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 var (
@@ -44,12 +45,13 @@ func (c Candidate) UniqueKey() string {
 
 // SelectConstraints enforces stateful project affinity and thoughtSignature family locks.
 type SelectConstraints struct {
-	UpstreamModel    string
-	AllowedBackends  []string // From ModelConfig.Backends (optional)
-	PinBackendFamily string   // Mandatory when thoughtSignature is present (forbids AI Studio <-> Vertex)
-	PinProjectID     string   // Mandatory for previous_interaction_id / stateful resource IDs
-	PinChannelID     string   // Optional preferred channel
-	Exclude          map[string]bool
+	UpstreamModel        string
+	AllowedBackends      []string // From ModelConfig.Backends (optional)
+	PinBackendFamily     string   // Mandatory when thoughtSignature is present (forbids AI Studio <-> Vertex)
+	PinProjectID         string   // Mandatory for previous_interaction_id / stateful resource IDs
+	PinChannelID         string   // Optional preferred/pinned channel (e.g. token.pinned_upstream or affinity)
+	RequireAllowUnlisted bool     // True when model was admitted via AI Studio allow_unlisted_models
+	Exclude              map[string]bool
 }
 
 // KeyHealthStatus reports passive health telemetry for the Admin Console.
@@ -196,6 +198,9 @@ func (s *Scheduler) buildCandidates(cfg *config.Config, c SelectConstraints) []C
 			if !ch.Enabled || !modelAllowedOnChannel(ch.Models) {
 				continue
 			}
+			if c.RequireAllowUnlisted && !ch.AllowUnlistedModels {
+				continue
+			}
 			if c.PinChannelID != "" && ch.ID != c.PinChannelID {
 				continue
 			}
@@ -223,7 +228,7 @@ func (s *Scheduler) buildCandidates(cfg *config.Config, c SelectConstraints) []C
 		}
 	}
 
-	if allowBackend("vertex") {
+	if allowBackend("vertex") && !c.RequireAllowUnlisted && !vertexnorm.IsDecisionV1Model(c.UpstreamModel) {
 		for i := range cfg.Upstreams.Vertex {
 			ch := &cfg.Upstreams.Vertex[i]
 			if !ch.Enabled || !modelAllowedOnChannel(ch.Models) {

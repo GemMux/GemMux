@@ -31,6 +31,7 @@ type PricingSpec struct {
 	ModelID          string  `json:"model_id"`
 	InputPer1M       float64 `json:"input_per_1m"`
 	OutputPer1M      float64 `json:"output_per_1m"`
+	VideoOutputPer1M float64 `json:"video_output_per_1m,omitempty"` // e.g. gemini-omni-1.2-flash $12/1M video vs $9/1M text
 	AudioInputPer1M  float64 `json:"audio_input_per_1m,omitempty"`
 	CacheReadMult    float64 `json:"cache_read_mult"`  // default 0.05 (95% discount)
 	CacheWriteMult   float64 `json:"cache_write_mult"` // 1.25x effective 2027-01-12
@@ -46,19 +47,20 @@ type PricingSpec struct {
 
 // UsageMetrics contains extracted token/tool/live metrics for exact micro-USD calculation.
 type UsageMetrics struct {
-	Model            string
-	ServiceTier      string // standard | flex | batch | priority
-	PromptTokens     int64
-	CachedTokens     int64
-	CacheWriteTokens int64
-	AudioInputTokens int64
-	OutputTokens     int64
-	ThinkingTokens   int64
-	GroundingQueries int64
-	LiveAudioSeconds float64
-	LiveVideoSeconds float64
-	LiveStandbySec   float64
-	IsFreeTier       bool
+	Model             string
+	ServiceTier       string // standard | flex | batch | priority
+	PromptTokens      int64
+	CachedTokens      int64
+	CacheWriteTokens  int64
+	AudioInputTokens  int64
+	OutputTokens      int64
+	VideoOutputTokens int64
+	ThinkingTokens    int64
+	GroundingQueries  int64
+	LiveAudioSeconds  float64
+	LiveVideoSeconds  float64
+	LiveStandbySec    float64
+	IsFreeTier        bool
 }
 
 // ResolvedModel holds the resolved allowlist entry, canonical upstream model, and pricing/deposit.
@@ -70,6 +72,7 @@ type ResolvedModel struct {
 	DepositMicroUSD      int64
 	SupportsInteractions bool
 	SupportsOpenAICompat bool
+	UnlistedOnly         bool // Admitted via AI Studio allow_unlisted_models; never spill to strict/Vertex pools
 }
 
 // UpstreamModelInfo represents a model discovered from live Google AI Studio / Vertex endpoints.
@@ -264,6 +267,16 @@ func builtinPricingSpecs() []PricingSpec {
 			DepositUSD:     0.02,
 		},
 		{
+			ModelID:        "gemini-3.8-flash-lite-tts",
+			InputPer1M:     0.25,
+			OutputPer1M:    5.00,
+			CacheReadMult:  0.05,
+			CacheWriteMult: 1.0,
+			FlexMult:       1.0,
+			PriorityMult:   1.0,
+			DepositUSD:     0.01,
+		},
+		{
 			ModelID:        "gemini-nano-banana-3",
 			InputPer1M:     1.50,
 			OutputPer1M:    30.00,
@@ -274,24 +287,70 @@ func builtinPricingSpecs() []PricingSpec {
 			DepositUSD:     0.15,
 		},
 		{
-			ModelID:        "gemini-omni-1.2-flash",
+			ModelID:          "gemini-omni-1.2-flash",
+			InputPer1M:       1.50,
+			OutputPer1M:      9.00,  // Text output $9/1M
+			VideoOutputPer1M: 12.00, // Video output $12/1M
+			CacheReadMult:    0.05,
+			CacheWriteMult:   1.0,
+			FlexMult:         1.0,
+			PriorityMult:     1.0,
+			DepositUSD:       0.50,
+		},
+		{
+			ModelID:        "lyria-4",
 			InputPer1M:     1.50,
 			OutputPer1M:    15.00,
 			CacheReadMult:  0.05,
 			CacheWriteMult: 1.0,
 			FlexMult:       1.0,
 			PriorityMult:   1.0,
-			DepositUSD:     0.50,
+			DepositUSD:     0.15,
+		},
+		{
+			ModelID:         "genie-4",
+			InputPer1M:      4.00,
+			OutputPer1M:     20.00,
+			CacheReadMult:   0.05,
+			CacheWriteMult:  1.0,
+			FlexMult:        1.0,
+			PriorityMult:    1.0,
+			LiveAudioPerMin: 6.00, // $0.10/sec interactive world rendering
+			LiveVideoPerMin: 6.00,
+			DepositUSD:      1.00,
+		},
+		{
+			ModelID:         "gemini-4-live-translate",
+			InputPer1M:      1.50,
+			OutputPer1M:     7.50,
+			CacheReadMult:   0.05,
+			CacheWriteMult:  1.0,
+			FlexMult:        1.0,
+			PriorityMult:    1.0,
+			LiveAudioPerMin: 0.09,
+			DepositUSD:      0.05,
+			HasFreeTier:     true,
 		},
 		{
 			ModelID:        "gemini-decision-2",
-			InputPer1M:     0.50,
+			InputPer1M:     0.11, // Standard $0.11/1M; Priority (1.8x) ~$0.198/1M
 			OutputPer1M:    0.00,
 			CacheReadMult:  0.05,
 			CacheWriteMult: 1.0,
 			FlexMult:       0.5,
 			PriorityMult:   1.8,
 			DepositUSD:     0.01,
+		},
+		{
+			ModelID:        "gemini-decision-1",
+			InputPer1M:     0.10, // Standard $0.10/1M; Priority (1.8x) $0.18/1M (AI Studio only)
+			OutputPer1M:    0.00,
+			CacheReadMult:  0.05,
+			CacheWriteMult: 1.0,
+			FlexMult:       0.5,
+			PriorityMult:   1.8,
+			DepositUSD:     0.01,
+			HasFreeTier:    true,
 		},
 		{
 			ModelID:        "gemini-embedding-2",
@@ -384,8 +443,33 @@ func (c *Catalog) ResolveModel(cfg *config.Config, token *config.ClientToken, re
 			break
 		}
 	}
+	unlistedOnly := false
 	if matched == nil {
-		return nil, fmt.Errorf("%w: %s", ErrModelNotEnabled, reqNorm)
+		// Tiered allowlist: Vertex AI channels strictly require explicit onboarding,
+		// while AI Studio free/dev channels may opt in via allow_unlisted_models=true.
+		hasUnlistedAIStudio := false
+		for i := range cfg.Upstreams.AIStudio {
+			ch := &cfg.Upstreams.AIStudio[i]
+			if !ch.Enabled || !ch.AllowUnlistedModels {
+				continue
+			}
+			if token != nil && token.PinnedUpstream != "" && token.PinnedUpstream != ch.ID {
+				continue
+			}
+			hasUnlistedAIStudio = true
+			break
+		}
+		if !hasUnlistedAIStudio {
+			return nil, fmt.Errorf("%w: %s", ErrModelNotEnabled, reqNorm)
+		}
+		synthetic := config.ModelConfig{
+			ID:            reqNorm,
+			UpstreamModel: reqNorm,
+			Enabled:       true,
+			Backends:      []string{"aistudio"},
+		}
+		matched = &synthetic
+		unlistedOnly = true
 	}
 
 	if token != nil && len(token.AllowedModels) > 0 {
@@ -424,6 +508,7 @@ func (c *Catalog) ResolveModel(cfg *config.Config, token *config.ClientToken, re
 		DepositMicroUSD:      USDToMicro(depositUSD),
 		SupportsInteractions: supportsInteractions,
 		SupportsOpenAICompat: supportsOpenAI,
+		UnlistedOnly:         unlistedOnly,
 	}, nil
 }
 
@@ -501,12 +586,21 @@ func (c *Catalog) CalculateCostMicroUSD(cfg *config.Config, m UsageMetrics) int6
 		audioRate = spec.AudioInputPer1M * tierMult
 	}
 	outputRate := spec.OutputPer1M * tierMult
+	videoOutRate := outputRate
+	if spec.VideoOutputPer1M > 0 {
+		videoOutRate = spec.VideoOutputPer1M * tierMult
+	}
+	textOutput := m.OutputTokens - m.VideoOutputTokens
+	if textOutput < 0 {
+		textOutput = 0
+	}
 
 	usd := (float64(uncachedPrompt)/1e6)*inputRate +
 		(float64(m.AudioInputTokens)/1e6)*audioRate +
 		(float64(m.CachedTokens)/1e6)*(inputRate*spec.CacheReadMult) +
 		(float64(m.CacheWriteTokens)/1e6)*(inputRate*spec.CacheWriteMult) +
-		(float64(m.OutputTokens+m.ThinkingTokens)/1e6)*outputRate +
+		(float64(textOutput+m.ThinkingTokens)/1e6)*outputRate +
+		(float64(m.VideoOutputTokens)/1e6)*videoOutRate +
 		float64(m.GroundingQueries)*spec.GroundingPerCall +
 		(m.LiveAudioSeconds/60.0)*spec.LiveAudioPerMin +
 		(m.LiveVideoSeconds/60.0)*spec.LiveVideoPerMin +

@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -569,6 +570,12 @@ func (m *Manager) HandleFileMetadata(w http.ResponseWriter, r *http.Request, tok
 // lock so concurrent requests never upload the same file twice, and returns both
 // the resolved upstream URI and the exact persisted MIMEType for Vertex backfill.
 func (m *Manager) ResolveForCandidate(ctx context.Context, gmuxID string, cand scheduler.Candidate) (vertexnorm.FileResolution, error) {
+	return m.ResolveForCandidateWithModel(ctx, gmuxID, cand, "")
+}
+
+// ResolveForCandidateWithModel selects the region-matched Vertex GCS bucket
+// (using gcs_buckets[us|eu|global] with gcs_bucket fallback) for upstreamModel.
+func (m *Manager) ResolveForCandidateWithModel(ctx context.Context, gmuxID string, cand scheduler.Candidate, upstreamModel string) (vertexnorm.FileResolution, error) {
 	now := time.Now().UTC()
 
 	var mimeType, localPath string
@@ -584,11 +591,17 @@ func (m *Manager) ResolveForCandidate(ctx context.Context, gmuxID string, cand s
 	_, _ = m.db.Exec(`UPDATE file_entries SET last_accessed_at = ? WHERE gmux_id = ?`, now.Unix(), gmuxID)
 
 	targetKey := cand.ProjectID
+	var targetBucket string
 	if cand.BackendFamily == "vertex" {
-		if cand.VertexChannel == nil || strings.TrimSpace(cand.VertexChannel.GCSBucket) == "" {
-			return vertexnorm.FileResolution{}, fmt.Errorf("vertex channel %q has no gcs_bucket configured for Files bridge", cand.ChannelID)
+		if cand.VertexChannel == nil {
+			return vertexnorm.FileResolution{}, fmt.Errorf("vertex channel %q unavailable for Files bridge", cand.ChannelID)
 		}
-		targetKey = "gcs:" + cand.VertexChannel.GCSBucket
+		loc := vertexnorm.RegionForModel(upstreamModel, cand.VertexChannel.DefaultLocation)
+		targetBucket = cand.VertexChannel.BucketForLocation(loc)
+		if targetBucket == "" {
+			return vertexnorm.FileResolution{}, fmt.Errorf("vertex channel %q has no gcs_bucket/gcs_buckets configured for location %q", cand.ChannelID, loc)
+		}
+		targetKey = "gcs:" + targetBucket
 	} else {
 		targetKey = "ais:" + cand.ProjectID
 	}
@@ -622,7 +635,7 @@ func (m *Manager) ResolveForCandidate(ctx context.Context, gmuxID string, cand s
 		var uri, remoteRef string
 		var upErr error
 		if cand.BackendFamily == "vertex" {
-			uri, remoteRef, upErr = m.pushToVertexGCS(ctx, cand.VertexChannel, gmuxID, localPath, mimeType, sizeBytes)
+			uri, remoteRef, upErr = m.pushToVertexGCS(ctx, cand.VertexChannel, targetBucket, gmuxID, localPath, mimeType, sizeBytes)
 		} else {
 			uri, remoteRef, upErr = m.pushToAIStudioFiles(ctx, cand.AIStudioChannel, cand.AIStudioKey, gmuxID, localPath, mimeType, sizeBytes)
 		}
@@ -737,9 +750,12 @@ func (m *Manager) pushToAIStudioFiles(
 func (m *Manager) pushToVertexGCS(
 	ctx context.Context,
 	ch *config.VertexChannel,
-	gmuxID, localPath, mimeType string,
+	bucket, gmuxID, localPath, mimeType string,
 	sizeBytes int64,
 ) (string, string, error) {
+	if strings.TrimSpace(bucket) == "" {
+		bucket = ch.BucketForLocation(ch.DefaultLocation)
+	}
 	cfg := m.cfgMgr.Get().Files
 	// Enforce gcs_max_active_bytes ceiling to prevent runaway GCS storage bills.
 	var activeGCSBytes int64
@@ -762,7 +778,7 @@ func (m *Manager) pushToVertexGCS(
 
 	objectName := cfg.GCSPrefix + gmuxID
 	uploadURL := fmt.Sprintf("https://storage.googleapis.com/upload/storage/v1/b/%s/o?uploadType=media&name=%s",
-		url.PathEscape(ch.GCSBucket), url.QueryEscape(objectName))
+		url.PathEscape(bucket), url.QueryEscape(objectName))
 
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -795,8 +811,8 @@ func (m *Manager) pushToVertexGCS(
 		return "", "", fmt.Errorf("vertex gcs upload HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
-	gsURI := fmt.Sprintf("gs://%s/%s", ch.GCSBucket, objectName)
-	return gsURI, ch.GCSBucket + "/" + objectName, nil
+	gsURI := fmt.Sprintf("gs://%s/%s", bucket, objectName)
+	return gsURI, bucket + "/" + objectName, nil
 }
 
 // ensureLocalCapacity checks local disk usage and LRU-evicts local copies of files
@@ -902,9 +918,10 @@ func (m *Manager) deleteRemoteObject(ctx context.Context, family, channelID, rem
 	}
 }
 
-// ProbeGCSLifecycle checks each enabled Vertex channel's GCS bucket at startup for
-// a 2-day Lifecycle Delete rule covering gemmux-tmp/, storing non-blocking warnings
-// with ready-to-run gcloud commands if missing or lacking storage.admin permission.
+// ProbeGCSLifecycle checks each enabled Vertex channel's GCS buckets (both legacy
+// gcs_bucket and multi-region gcs_buckets) at startup for a 2-day Lifecycle Delete rule
+// covering gemmux-tmp/, storing non-blocking warnings with ready-to-run gcloud commands
+// if missing or lacking storage.admin permission.
 func (m *Manager) ProbeGCSLifecycle(ctx context.Context) {
 	cfg := m.cfgMgr.Get()
 	prefix := cfg.Files.GCSPrefix
@@ -912,42 +929,62 @@ func (m *Manager) ProbeGCSLifecycle(ctx context.Context) {
 
 	for i := range cfg.Upstreams.Vertex {
 		ch := &cfg.Upstreams.Vertex[i]
-		if !ch.Enabled || strings.TrimSpace(ch.GCSBucket) == "" {
+		if !ch.Enabled {
 			continue
 		}
-		gcloudCmd := fmt.Sprintf(
-			`gcloud storage buckets update gs://%s --lifecycle-file=<(echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":2,"matchesPrefix":["%s"]}}]}')`,
-			ch.GCSBucket, prefix,
-		)
-		tok, err := m.vtxTrans.AccessToken(ctx, ch)
-		if err != nil {
-			warnings = append(warnings, GCSLifecycleWarning{
-				ChannelID: ch.ID, Bucket: ch.GCSBucket,
-				Message: "Could not authenticate to inspect GCS bucket lifecycle; GemMux active 48h GC remains enabled.",
-				Command: gcloudCmd,
-			})
+		bucketSet := make(map[string]struct{})
+		if b := strings.TrimSpace(ch.GCSBucket); b != "" {
+			bucketSet[b] = struct{}{}
+		}
+		for _, b := range ch.GCSBuckets {
+			if b = strings.TrimSpace(b); b != "" {
+				bucketSet[b] = struct{}{}
+			}
+		}
+		if len(bucketSet) == 0 {
 			continue
 		}
-		client, err := m.vtxTrans.HTTPClient(ch)
-		if err != nil {
-			continue
+		buckets := make([]string, 0, len(bucketSet))
+		for b := range bucketSet {
+			buckets = append(buckets, b)
 		}
-		probeURL := fmt.Sprintf("https://storage.googleapis.com/storage/v1/b/%s?fields=lifecycle", url.PathEscape(ch.GCSBucket))
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
-		req.Header.Set("Authorization", "Bearer "+tok)
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(prefix)) {
-			warnings = append(warnings, GCSLifecycleWarning{
-				ChannelID: ch.ID,
-				Bucket:    ch.GCSBucket,
-				Message:   fmt.Sprintf("GCS bucket %q lacks a verified 2-day Lifecycle Delete rule on prefix %q (active GemMux GC will still clean expired objects).", ch.GCSBucket, prefix),
-				Command:   gcloudCmd,
-			})
+		sort.Strings(buckets)
+
+		tok, tokErr := m.vtxTrans.AccessToken(ctx, ch)
+		client, cliErr := m.vtxTrans.HTTPClient(ch)
+		for _, bucket := range buckets {
+			gcloudCmd := fmt.Sprintf(
+				`gcloud storage buckets update gs://%s --lifecycle-file=<(echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":2,"matchesPrefix":["%s"]}}]}')`,
+				bucket, prefix,
+			)
+			if tokErr != nil {
+				warnings = append(warnings, GCSLifecycleWarning{
+					ChannelID: ch.ID, Bucket: bucket,
+					Message: "Could not authenticate to inspect GCS bucket lifecycle; GemMux active 48h GC remains enabled.",
+					Command: gcloudCmd,
+				})
+				continue
+			}
+			if cliErr != nil {
+				continue
+			}
+			probeURL := fmt.Sprintf("https://storage.googleapis.com/storage/v1/b/%s?fields=lifecycle", url.PathEscape(bucket))
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(prefix)) {
+				warnings = append(warnings, GCSLifecycleWarning{
+					ChannelID: ch.ID,
+					Bucket:    bucket,
+					Message:   fmt.Sprintf("GCS bucket %q lacks a verified 2-day Lifecycle Delete rule on prefix %q (active GemMux GC will still clean expired objects).", bucket, prefix),
+					Command:   gcloudCmd,
+				})
+			}
 		}
 	}
 

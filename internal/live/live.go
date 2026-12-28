@@ -375,6 +375,18 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 		for {
 			mt, payload, err := downConn.ReadMessage()
 			if err != nil {
+				// Proactively send interaction.complete upstream on unexpected client
+				// disconnect so continuous rendering models (e.g. genie-4 at $0.10/sec)
+				// stop server-side billing immediately.
+				if mode == sdklive.ModeLiveInteractions {
+					state.mu.Lock()
+					iid := state.interactionID
+					state.mu.Unlock()
+					upWriteMu.Lock()
+					_ = upConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+					_ = upConn.WriteMessage(websocket.TextMessage, sdklive.BuildCompleteFrame(iid))
+					upWriteMu.Unlock()
+				}
 				return
 			}
 			if mt == websocket.TextMessage {

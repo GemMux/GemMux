@@ -1,7 +1,7 @@
 //go:build !desktop
 
 // Command gemmux runs the headless GemMux gateway + embedded WebUI server
-// compiled with CGO_ENABLED=0 for single-binary CLI, Docker, and Homebrew use.
+// compiled with CGO_ENABLED=0 for single-binary CLI and Docker use.
 package main
 
 import (
@@ -19,7 +19,7 @@ import (
 )
 
 var (
-	version = "0.3.0-dev"
+	version = "0.4.0-dev"
 	commit  = "none"
 	date    = "unknown"
 )

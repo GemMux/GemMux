@@ -454,6 +454,10 @@ func ParseStatefulResourcePath(path string) (kind string, id string, ok bool) {
 		return "environment", rawID, true
 	case "fileSearchStores":
 		return "file_search_store", rawID, true
+	case "operations":
+		return "operation", rawID, true
+	case "webhooks":
+		return "webhook", rawID, true
 	default:
 		return "", "", false
 	}

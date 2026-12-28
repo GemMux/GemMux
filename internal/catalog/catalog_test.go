@@ -40,3 +40,44 @@ func TestSyncRemotePricingSanityGuards(t *testing.T) {
 		t.Fatalf("existing built-in pricing must not be corrupted: %+v", got)
 	}
 }
+
+func Test202612PricingCatalogAndVideoOutputSplit(t *testing.T) {
+	cat := New()
+
+	// gemini-omni-1.2-flash: 1M total output = 500k text ($9/1M = $4.50) + 500k video ($12/1M = $6.00) = $10.50 (no double count!)
+	omniCost := cat.CalculateCostMicroUSD(nil, UsageMetrics{
+		Model:             "gemini-omni-1.2-flash",
+		OutputTokens:      1_000_000,
+		VideoOutputTokens: 500_000,
+	})
+	if omniCost != 10_500_000 {
+		t.Fatalf("expected gemini-omni-1.2-flash split cost 10_500_000 microUSD ($10.50), got %d", omniCost)
+	}
+
+	// genie-4: 10 seconds interactive rendering at $0.10/sec ($6/min) = $1.00
+	genieCost := cat.CalculateCostMicroUSD(nil, UsageMetrics{
+		Model:            "genie-4",
+		LiveVideoSeconds: 10,
+	})
+	if genieCost != 1_000_000 {
+		t.Fatalf("expected genie-4 10s cost 1_000_000 microUSD ($1.00), got %d", genieCost)
+	}
+
+	// gemini-decision-2: 1M input tokens at priority tier ($0.11 * 1.8 = $0.198)
+	dec2Cost := cat.CalculateCostMicroUSD(nil, UsageMetrics{
+		Model:        "gemini-decision-2",
+		ServiceTier:  "priority",
+		PromptTokens: 1_000_000,
+	})
+	if dec2Cost != 198_000 {
+		t.Fatalf("expected gemini-decision-2 priority cost 198_000 microUSD ($0.198), got %d", dec2Cost)
+	}
+
+	// Verify lyria-4, gemini-3.8-flash-lite-tts, gemini-4-live-translate exist.
+	for _, id := range []string{"lyria-4", "gemini-3.8-flash-lite-tts", "gemini-4-live-translate", "gemini-decision-1"} {
+		spec := cat.PricingFor(id, nil)
+		if spec.ModelID != id {
+			t.Fatalf("expected built-in spec for %q, got %+v", id, spec)
+		}
+	}
+}

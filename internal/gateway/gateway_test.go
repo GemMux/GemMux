@@ -221,3 +221,154 @@ func TestGatewayAnthropicTranslationAndPreFirstByteFailover(t *testing.T) {
 		t.Fatalf("unexpected translated claude response: %s", body)
 	}
 }
+
+func TestGatewayModelGetCountTokensDecisionsUnlistedAndPinnedUpstream(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	var gotPriorityHeader string
+	var gotChannelKey string
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		gotKey := r.Header.Get("x-goog-api-key")
+		gotChannelKey = gotKey
+		if h := r.Header.Get("X-Vertex-AI-LLM-Shared-Request-Type"); h != "" {
+			gotPriorityHeader = h
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":countTokens"):
+			_, _ = w.Write([]byte(`{"totalTokens":42}`))
+		case r.URL.Path == "/v1beta/decisions":
+			_, _ = w.Write([]byte(`{"scores":[0.95],"usageMetadata":{"promptTokenCount":1000000,"candidatesTokenCount":0}}`))
+		default:
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`))
+		}
+	}))
+	defer mock.Close()
+
+	gw, led, cfgMgr := setupTestGateway(t, mock.URL)
+
+	// Configure a second AI Studio channel with allow_unlisted_models=true + a P0 Vertex channel
+	// (with invalid SA so any accidental routing to Vertex fails cleanly) + gemini-decision-1/2 models.
+	_ = cfgMgr.Update(func(c *config.Config) error {
+		c.Models = append(c.Models,
+			config.ModelConfig{ID: "gemini-decision-1", UpstreamModel: "gemini-decision-1", Enabled: true},
+			config.ModelConfig{ID: "gemini-decision-2", UpstreamModel: "gemini-decision-2", Enabled: true},
+		)
+		c.Upstreams.AIStudio[0].Priority = 2
+		c.Upstreams.AIStudio = append(c.Upstreams.AIStudio, config.AIStudioChannel{
+			ID:                  "ais-day0",
+			Name:                "AI Studio Day-0 Unlisted",
+			Enabled:             true,
+			Priority:            1,
+			BaseURL:             mock.URL,
+			AllowUnlistedModels: true,
+			Keys: []config.AIStudioKey{
+				{ID: "k-day0", APIKey: "day0-secret-key", ProjectID: "proj-day0", Tier: "paid", Enabled: true},
+			},
+		})
+		c.Upstreams.Vertex = []config.VertexChannel{
+			{
+				ID:       "vtx-p0",
+				Enabled:  true,
+				Priority: 0, // Higher priority than AI Studio!
+				ProjectID: "dummy-proj",
+				AuthType: "service_account",
+				CredentialsJSON: `{"type":"invalid"}`,
+			},
+		}
+		c.Tokens = append(c.Tokens, config.ClientToken{
+			ID:             "pinned-tok",
+			Name:           "Pinned Token",
+			Key:            "gm-sk-pinned",
+			Enabled:        true,
+			PinnedUpstream: "ais-test",
+			Budget: config.BudgetConfig{
+				DailyUSD:       0.0001, // Below gemini-4-neon's $0.10 deposit to verify :countTokens bypass!
+				MaxConcurrency: 5,
+			},
+		})
+		return nil
+	})
+
+	// 1. GET /v1beta/models/gemini-4-neon and /v1/models/gemini-4-neon return 200 locally with ZERO upstream calls!
+	reqGetBeta := httptest.NewRequest(http.MethodGet, "/v1beta/models/gemini-4-neon", nil)
+	reqGetBeta.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	recGetBeta := httptest.NewRecorder()
+	gw.ServeHTTP(recGetBeta, reqGetBeta)
+	if recGetBeta.Code != http.StatusOK || !strings.Contains(recGetBeta.Body.String(), `"name":"models/gemini-4-neon"`) {
+		t.Fatalf("GET /v1beta/models/gemini-4-neon failed: %d %s", recGetBeta.Code, recGetBeta.Body.String())
+	}
+
+	reqGetV1 := httptest.NewRequest(http.MethodGet, "/v1/models/gemini-4-neon", nil)
+	reqGetV1.Header.Set("Authorization", "Bearer gm-sk-local-dev")
+	recGetV1 := httptest.NewRecorder()
+	gw.ServeHTTP(recGetV1, reqGetV1)
+	if recGetV1.Code != http.StatusOK || !strings.Contains(recGetV1.Body.String(), `"id":"gemini-4-neon"`) {
+		t.Fatalf("GET /v1/models/gemini-4-neon failed: %d %s", recGetV1.Code, recGetV1.Body.String())
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls for local model get, got %d", upstreamCalls.Load())
+	}
+
+	// 2. :countTokens bypasses concurrency deposit even when token budget ($0.0001) < deposit ($0.10) AND honors pinned_upstream!
+	reqCount := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:countTokens", bytes.NewReader([]byte(`{"contents":[{"parts":[{"text":"hi"}]}]}`)))
+	reqCount.Header.Set("x-goog-api-key", "gm-sk-pinned")
+	recCount := httptest.NewRecorder()
+	gw.ServeHTTP(recCount, reqCount)
+	if recCount.Code != http.StatusOK || !strings.Contains(recCount.Body.String(), `"totalTokens":42`) {
+		t.Fatalf(":countTokens failed: %d %s", recCount.Code, recCount.Body.String())
+	}
+	if gotChannelKey != "upstream-key-1" && gotChannelKey != "upstream-key-2" {
+		t.Fatalf("expected pinned_upstream ais-test key, got %q", gotChannelKey)
+	}
+
+	// 3. Day-0 unlisted model admitted ONLY on AI Studio channel with allow_unlisted_models=true (NEVER Vertex P0!).
+	reqUnlisted := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-5-preview-day0:generateContent", bytes.NewReader([]byte(`{"contents":[{"parts":[{"text":"hello"}]}]}`)))
+	reqUnlisted.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	recUnlisted := httptest.NewRecorder()
+	gw.ServeHTTP(recUnlisted, reqUnlisted)
+	if recUnlisted.Code != http.StatusOK {
+		t.Fatalf("unlisted Day-0 model on AI Studio failed: %d %s", recUnlisted.Code, recUnlisted.Body.String())
+	}
+	if gotChannelKey != "day0-secret-key" {
+		t.Fatalf("expected Day-0 unlisted model routed strictly to ais-day0, got key %q", gotChannelKey)
+	}
+
+	// 4. gemini-decision-1 is strictly locked to AI Studio (never picks Vertex P0).
+	reqDec1 := httptest.NewRequest(http.MethodPost, "/v1beta/decisions", bytes.NewReader([]byte(`{"model":"gemini-decision-1","query":"test","documents":["a"]}`)))
+	reqDec1.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	recDec1 := httptest.NewRecorder()
+	gw.ServeHTTP(recDec1, reqDec1)
+	if recDec1.Code != http.StatusOK {
+		t.Fatalf("gemini-decision-1 should lock to AI Studio and succeed, got %d %s", recDec1.Code, recDec1.Body.String())
+	}
+
+	// 5. /v1beta/decisions with X-Vertex-AI-LLM-Shared-Request-Type: priority applies 1.8x priority billing on gemini-decision-2.
+	// Disable dummy vertex channel so this test routes to mock AI Studio while exercising priority header parsing & settlement.
+	_ = cfgMgr.Update(func(c *config.Config) error {
+		c.Upstreams.Vertex[0].Enabled = false
+		return nil
+	})
+	reqDec2 := httptest.NewRequest(http.MethodPost, "/v1beta/decisions", bytes.NewReader([]byte(`{"model":"gemini-decision-2","query":"rank","documents":["a","b"]}`)))
+	reqDec2.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	reqDec2.Header.Set("X-Vertex-AI-LLM-Shared-Request-Type", "priority")
+	recDec2 := httptest.NewRecorder()
+	gw.ServeHTTP(recDec2, reqDec2)
+	if recDec2.Code != http.StatusOK {
+		t.Fatalf("gemini-decision-2 priority request failed: %d %s", recDec2.Code, recDec2.Body.String())
+	}
+	if gotPriorityHeader != "priority" {
+		t.Fatalf("expected priority header forwarded upstream, got %q", gotPriorityHeader)
+	}
+	// Verify settled daily spend on ais-day0 includes ~$0.198 (1M tokens * $0.11 * 1.8 priority multiplier).
+	foundPrioritySpend := false
+	for _, s := range led.SnapshotStats() {
+		if s.ScopeType == "channel" && s.ScopeID == "ais-day0" && s.DailySpentUSD >= 0.19 {
+			foundPrioritySpend = true
+		}
+	}
+	if !foundPrioritySpend {
+		t.Fatalf("expected priority 1.8x billing (~$0.198) settled on ais-day0, stats=%+v", led.SnapshotStats())
+	}
+}

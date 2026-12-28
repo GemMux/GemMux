@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"strings"
+
 	"github.com/tidwall/gjson"
 
 	"github.com/gemmux/gemmux/internal/catalog"
@@ -27,8 +29,13 @@ func extractUsageMetrics(raw []byte, upstreamModel, serviceTier string, isFreeTi
 		m.OutputTokens = um.Get("candidatesTokenCount").Int()
 		m.ThinkingTokens = um.Get("thoughtsTokenCount").Int()
 		for _, det := range um.Get("promptTokensDetails").Array() {
-			if det.Get("modality").String() == "AUDIO" {
+			if strings.EqualFold(det.Get("modality").String(), "AUDIO") {
 				m.AudioInputTokens += det.Get("tokenCount").Int()
+			}
+		}
+		for _, det := range um.Get("candidatesTokensDetails").Array() {
+			if strings.EqualFold(det.Get("modality").String(), "VIDEO") {
+				m.VideoOutputTokens += det.Get("tokenCount").Int()
 			}
 		}
 		if st := um.Get("trafficType").String(); st != "" && m.ServiceTier == "" {
@@ -70,6 +77,11 @@ func extractUsageMetrics(raw []byte, upstreamModel, serviceTier string, isFreeTi
 		if v := iu.Get("total_tool_use_tokens").Int(); v > 0 {
 			m.PromptTokens += v
 		}
+		for _, det := range iu.Get("output_tokens_by_modality").Array() {
+			if strings.EqualFold(det.Get("modality").String(), "video") {
+				m.VideoOutputTokens += det.Get("tokens").Int()
+			}
+		}
 	}
 
 	return m
@@ -90,6 +102,9 @@ func mergeUsage(dst *catalog.UsageMetrics, src catalog.UsageMetrics) {
 	}
 	if src.OutputTokens > dst.OutputTokens {
 		dst.OutputTokens = src.OutputTokens
+	}
+	if src.VideoOutputTokens > dst.VideoOutputTokens {
+		dst.VideoOutputTokens = src.VideoOutputTokens
 	}
 	if src.ThinkingTokens > dst.ThinkingTokens {
 		dst.ThinkingTokens = src.ThinkingTokens

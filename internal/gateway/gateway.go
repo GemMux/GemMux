@@ -213,21 +213,33 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Model list endpoints (/v1/models and /v1beta/models).
+	// 2. Model list & single-model detail endpoints (/v1/models, /v1beta/models, /v1beta/models/{model}).
 	if r.Method == http.MethodGet && (r.URL.Path == "/v1/models" || r.URL.Path == "/v1beta/models") {
 		g.handleListModels(w, r, cfg, tok)
 		return
 	}
+	if r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/v1beta/models/") || strings.HasPrefix(r.URL.Path, "/v1/models/")) {
+		if _, action, _ := splitModelActionPath(r.URL.Path); action == "" {
+			g.handleGetModel(w, r, cfg, tok)
+			return
+		}
+	}
 
 	// 3. Stateful resource sub-routes (GET/DELETE/POST /v1beta/interactions/{id}[/cancel|:cancel],
-	//    cachedContents/{id}, batches/{id}, voices/{id}, agents/{id}, environments/{id}, fileSearchStores/{id}).
+	//    cachedContents/{id}, batches/{id}, voices/{id}, agents/{id}, environments/{id}, fileSearchStores/{id}, operations/{id}, webhooks/{id}).
 	if resKind, resID, isStateful := affinity.ParseStatefulResourcePath(r.URL.Path); isStateful {
 		g.handleStatefulResourceSubroute(w, r, cfg, tok, resKind, resID)
 		return
 	}
 
 	// 4. Read raw request body ONCE into pooled buffer (enforcing max bytes, preserving exact byte order).
-	rawBody, releaseBuf, err := readPooledBody(r, cfg.Server.RequestMaxBytes)
+	maxBody := cfg.Server.RequestMaxBytes
+	if r.URL.Path == "/v1beta/decisions" || r.URL.Path == "/v1/decisions" {
+		if cfg.Server.DecisionsMaxBytes > maxBody {
+			maxBody = cfg.Server.DecisionsMaxBytes
+		}
+	}
+	rawBody, releaseBuf, err := readPooledBody(r, maxBody)
 	if err != nil {
 		writeNormalizedError(w, clientProto, http.StatusRequestEntityTooLarge, err.Error())
 		return
@@ -353,12 +365,40 @@ func (g *Gateway) handleListModels(w http.ResponseWriter, r *http.Request, cfg *
 	items := make([]map[string]any, 0, len(models))
 	for _, m := range models {
 		items = append(items, map[string]any{
-			"name":        "models/" + m.ID,
-			"displayName": m.ID,
-			"description": "Mapped to " + m.UpstreamModel,
+			"name":                       "models/" + m.ID,
+			"baseModelId":                m.UpstreamModel,
+			"displayName":                m.ID,
+			"description":                "Mapped to " + m.UpstreamModel,
+			"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens", "embedContent"},
 		})
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"models": items})
+}
+
+func (g *Gateway) handleGetModel(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken) {
+	modelID, _, _ := splitModelActionPath(r.URL.Path)
+	resolved, err := g.catalog.ResolveModel(cfg, tok, modelID)
+	if err != nil {
+		writeModelResolveError(w, detectClientProtocol(r.URL.Path), err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if strings.HasPrefix(r.URL.Path, "/v1/models/") {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":       resolved.RequestedID,
+			"object":   "model",
+			"created":  1764547200,
+			"owned_by": "google",
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"name":                       "models/" + resolved.RequestedID,
+		"baseModelId":                resolved.UpstreamModel,
+		"displayName":                resolved.RequestedID,
+		"description":                "Mapped to " + resolved.UpstreamModel,
+		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens", "embedContent"},
+	})
 }
 
 // --- Native Gemini /v1beta/models/{model}:{action} ---
@@ -380,19 +420,21 @@ func (g *Gateway) handleNativeGeminiModelRoute(w http.ResponseWriter, r *http.Re
 		upstreamPath += ":" + action
 	}
 	isStream := strings.EqualFold(action, "streamGenerateContent") || strings.EqualFold(r.URL.Query().Get("alt"), "sse")
+	skipDeposit := strings.EqualFold(action, "countTokens")
 
 	g.dispatch(w, r, dispatchPlan{
-		cfg:                cfg,
-		tok:                tok,
-		clientProto:        vertexnorm.ProtocolGemini,
-		upstreamProto:      vertexnorm.ProtocolGemini,
-		resolved:           resolved,
-		upstreamPath:       upstreamPath,
-		rawQuery:           r.URL.RawQuery,
-		rawBody:            rawBody,
-		isStream:           isStream,
-		modelInBody:        false, // Model lives in URL path -> Fast-Path preserves 100% raw body!
-		backfillRespModel:  false,
+		cfg:               cfg,
+		tok:               tok,
+		clientProto:       vertexnorm.ProtocolGemini,
+		upstreamProto:     vertexnorm.ProtocolGemini,
+		resolved:          resolved,
+		upstreamPath:      upstreamPath,
+		rawQuery:          r.URL.RawQuery,
+		rawBody:           rawBody,
+		isStream:          isStream,
+		skipDeposit:       skipDeposit,
+		modelInBody:       false, // Model lives in URL path -> Fast-Path preserves 100% raw body!
+		backfillRespModel: false,
 	})
 }
 
@@ -757,9 +799,18 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 	}
 
 	serviceTier, _ := vertexnorm.ExtractTopLevelStringField(sendBody, "service_tier")
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Vertex-AI-LLM-Shared-Request-Type")), "priority") {
+		serviceTier = "priority"
+	}
 	if serviceTier == "" {
 		serviceTier = "standard"
 	}
+
+	// Honor token-level pinned_upstream when no stateful affinity pin overrides it.
+	if pinChannel == "" && p.tok != nil && strings.TrimSpace(p.tok.PinnedUpstream) != "" {
+		pinChannel = strings.TrimSpace(p.tok.PinnedUpstream)
+	}
+	requireUnlisted := p.resolved != nil && p.resolved.UnlistedOnly
 
 	// 4. Pre-first-byte retry & failover loop across priority tiers.
 	excluded := make(map[string]bool)
@@ -770,12 +821,13 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		cand, err := g.scheduler.Select(p.cfg, scheduler.SelectConstraints{
-			UpstreamModel:    upstreamModel,
-			AllowedBackends:  allowedBackends,
-			PinBackendFamily: pinFamily,
-			PinProjectID:     pinProject,
-			PinChannelID:     pinChannel,
-			Exclude:          excluded,
+			UpstreamModel:        upstreamModel,
+			AllowedBackends:      allowedBackends,
+			PinBackendFamily:     pinFamily,
+			PinProjectID:         pinProject,
+			PinChannelID:         pinChannel,
+			RequireAllowUnlisted: requireUnlisted,
+			Exclude:              excluded,
 		})
 		if err != nil {
 			if lastStatus != 0 {
@@ -808,10 +860,10 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 			}
 		}
 
-		// Lazily push any staged files/gmux_* virtual URIs to this candidate (with singleflight + Vertex mimeType backfill!).
+		// Lazily push any staged files/gmux_* virtual URIs to this candidate (with singleflight + multi-region GCS + Vertex mimeType backfill!).
 		if g.files != nil && vertexnorm.HasVirtualFileURI(candBody) {
 			rewritten, _, rErr := vertexnorm.RewriteVirtualFileURIs(candBody, func(gmuxID string) (vertexnorm.FileResolution, error) {
-				return g.files.ResolveForCandidate(r.Context(), gmuxID, cand)
+				return g.files.ResolveForCandidateWithModel(r.Context(), gmuxID, cand, upstreamModel)
 			})
 			if rErr != nil {
 				if errors.Is(rErr, files.ErrProjectStorageFull) {
@@ -1291,6 +1343,10 @@ func statefulCollectionKind(path string) string {
 		return "environment"
 	case "fileSearchStores":
 		return "file_search_store"
+	case "operations":
+		return "operation"
+	case "webhooks":
+		return "webhook"
 	default:
 		return ""
 	}
