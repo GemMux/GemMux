@@ -26,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Container Registry Migrated to Docker Hub**: Switched `.github/workflows/release.yml`, `Dockerfile`, and documentation from GHCR to Docker Hub (`elleryhe/gemmux:latest` by default, configurable via `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`, and `vars.DOCKERHUB_REPO`), aligning container working directory to `/app` with `GEMMUX_CONFIG=/app/config.yaml`.
-- **Distribution Scope Alignment**: Removed unpublished package managers (`brew`, `npx`, `uvx`, `winget`) from user-facing documentation and disabled the Homebrew tap block in `.goreleaser.yaml` until official package repositories are published.
+- **Container Registry Migrated to Docker Hub**: Switched `.github/workflows/release.yml`, `Dockerfile`, and documentation from GHCR to Docker Hub (`elleryhe/gemmux:latest` by default, configurable via `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`, and `vars.DOCKERHUB_REPO`), updated Docker base images to `golang:1.27-alpine` and `alpine:3.25` with QEMU multi-arch support and build-time version ldflags, and aligned container working directory to `/app` with `GEMMUX_CONFIG=/app/config.yaml`.
+- **Distribution & Desktop Alignment**: Removed unpublished package managers (`brew`, `npx`, `uvx`, `winget`) from user-facing documentation and disabled the Homebrew tap block in `.goreleaser.yaml`; locked `desktop/go.mod` & `desktop/go.sum`, aligned all package/desktop metadata to `0.4.0`, and enabled `webkit2_41` for Ubuntu 24.04 Wails desktop builds.
 
 ## [0.3.0] - 2026-12-28
 
