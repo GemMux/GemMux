@@ -70,23 +70,24 @@ upstreams:
           tier: "free"
           enabled: true
 
+  # Google Cloud Gemini platform (formerly Vertex AI; YAML key kept as `vertex` for compatibility)
   vertex:
     - id: "vertex-prod"
-      name: "Vertex AI Enterprise Fallback"
+      name: "Google Cloud Gemini Platform (Vertex AI)"
       enabled: false
       priority: 2 # P2 fallback
       weight: 1
       project_id: "my-gcp-project"
       default_location: "global" # transcribe & decision-2 auto-switch to "us"/"eu"
       gcs_bucket: "my-gemmux-tmp-bucket"
-      # Optional per-region GCS staging buckets for multi-region Vertex residency
+      # Optional per-region GCS staging buckets for multi-region Gemini platform residency
       gcs_buckets:
         global: "my-gemmux-tmp-bucket"
         us: "my-gemmux-tmp-us"
         eu: "my-gemmux-tmp-eu"
-      # Vertex intentionally uses official googleapis.com endpoints; use proxy_url if needed
+      # Gemini platform (Vertex AI) strictly uses official googleapis.com endpoints; use proxy_url if needed
       proxy_url: ""
-      auth_type: "service_account" # service_account | adc | express
+      auth_type: "service_account" # service_account | adc | express (Gemini platform in express mode)
       credentials_file: "./service-account.json"
       budget:
         daily_usd: 20.0

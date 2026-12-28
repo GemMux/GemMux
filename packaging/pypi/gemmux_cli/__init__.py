@@ -13,7 +13,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = os.environ.get("GEMMUX_VERSION", "0.3.0")
+VERSION = os.environ.get("GEMMUX_VERSION", "0.4.0")
 REPO = "GemMux/GemMux"
 
 
