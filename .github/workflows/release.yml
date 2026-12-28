@@ -2,35 +2,260 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
-      - "v*"
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish Docker Hub images, Git tag, and GitHub Release (leave false for dry-run build)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  goreleaser:
-    name: GoReleaser Zero-CGO Binaries
+  prepare:
+    name: Detect Release Version
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.detect.outputs.should_build }}
+      should_publish: ${{ steps.detect.outputs.should_publish }}
+      version: ${{ steps.detect.outputs.version }}
+      tag: ${{ steps.detect.outputs.tag }}
+      needs_tag_push: ${{ steps.detect.outputs.needs_tag_push }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve planned version and tag state
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_PUBLISH: ${{ inputs.publish == true && 'true' || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version '${VERSION}' in VERSION"
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" && "${REF_FULL}" == refs/tags/v* ]]; then
+            TAG_VERSION="${REF_NAME#v}"
+            if [[ "${VERSION}" != "${TAG_VERSION}" ]]; then
+              echo "::error::VERSION (${VERSION}) does not match git tag (${REF_NAME})"
+              exit 1
+            fi
+            TAG="v${VERSION}"
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              echo "GitHub Release ${TAG} already exists; skipping duplicate tag run."
+              SHOULD_BUILD="false"
+              SHOULD_PUBLISH="false"
+            else
+              SHOULD_BUILD="true"
+              SHOULD_PUBLISH="true"
+            fi
+            NEEDS_TAG_PUSH="false"
+          elif [[ "${EVENT_NAME}" == "push" && "${REF_FULL}" == "refs/heads/main" ]]; then
+            TAG="v${VERSION}"
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              echo "Tag ${TAG} already exists on origin; skipping release pipeline for non-version-bump commit on main."
+              SHOULD_BUILD="false"
+              SHOULD_PUBLISH="false"
+              NEEDS_TAG_PUSH="false"
+            else
+              echo "Detected new planned version ${VERSION} on main (tag ${TAG} not yet created); starting automated release."
+              if [[ -f CHANGELOG.md ]] && ! grep -Eq "^## \[${VERSION//./\\.}\]" CHANGELOG.md; then
+                echo "::warning::CHANGELOG.md does not contain a '## [${VERSION}]' heading; GitHub Release will rely on auto-generated notes."
+              fi
+              SHOULD_BUILD="true"
+              SHOULD_PUBLISH="true"
+              NEEDS_TAG_PUSH="true"
+            fi
+          else
+            # workflow_dispatch
+            TAG="v${VERSION}"
+            SHOULD_BUILD="true"
+            if [[ "${DISPATCH_PUBLISH}" == "true" ]]; then
+              if gh release view "${TAG}" >/dev/null 2>&1; then
+                echo "::error::GitHub Release ${TAG} already exists; bump VERSION before publishing."
+                exit 1
+              fi
+              SHOULD_PUBLISH="true"
+              if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+                NEEDS_TAG_PUSH="false"
+              else
+                NEEDS_TAG_PUSH="true"
+              fi
+            else
+              SHOULD_PUBLISH="false"
+              NEEDS_TAG_PUSH="false"
+            fi
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "should_build=${SHOULD_BUILD}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+            echo "needs_tag_push=${NEEDS_TAG_PUSH}"
+          } >> "$GITHUB_OUTPUT"
+
+  web-dist:
+    name: Build Embedded WebUI Bundle
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
+      - name: Install & build production WebUI
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  binaries:
+    name: Zero-CGO Release Binaries (6 Targets)
+    needs:
+      - prepare
+      - web-dist
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
-        with:
-          distribution: goreleaser
-          version: "~> v2"
-          args: release --clean
+      - name: Cross-compile and package zero-CGO archives
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ github.sha }}
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          SHORT_COMMIT="${COMMIT:0:7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p dist-binaries
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            BIN="gemmux"
+            [[ "${GOOS}" == "windows" ]] && BIN="gemmux.exe"
+
+            STAGE="$(mktemp -d)"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath \
+              -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${SHORT_COMMIT} -X main.date=${BUILD_DATE}" \
+              -o "${STAGE}/${BIN}" ./cmd/gemmux
+
+            cp LICENSE NOTICE README.md README.zh-CN.md config.example.yaml "${STAGE}/"
+
+            if [[ "${GOOS}" == "windows" ]]; then
+              (cd "${STAGE}" && zip -rq "${GITHUB_WORKSPACE}/dist-binaries/gemmux_${VERSION}_${GOOS}_${GOARCH}.zip" .)
+            else
+              tar -czf "dist-binaries/gemmux_${VERSION}_${GOOS}_${GOARCH}.tar.gz" -C "${STAGE}" .
+            fi
+            rm -rf "${STAGE}"
+          done
+          ls -lh dist-binaries/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-binaries
+          path: dist-binaries/*
+          if-no-files-found: error
+
+  desktop:
+    name: Wails Desktop (${{ matrix.os }})
+    needs:
+      - prepare
+      - web-dist
+    if: needs.prepare.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: darwin/universal
+            tags: desktop
+            artifact: gemmux-desktop-darwin-universal.zip
+          - os: windows-latest
+            platform: windows/amd64
+            tags: desktop
+            artifact: gemmux-desktop-windows-amd64.zip
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            tags: desktop,webkit2_41
+            artifact: gemmux-desktop-linux-amd64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Linux GTK/WebKit dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Install Wails CLI & build desktop bundle
+        working-directory: desktop
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@latest
+          wails build -s -tags ${{ matrix.tags }} -platform ${{ matrix.platform }}
+      - name: Package desktop artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            tar -czf "dist-desktop/${{ matrix.artifact }}" -C desktop/build/bin .
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'desktop/build/bin/*' -DestinationPath 'dist-desktop/${{ matrix.artifact }}' -Force"
+          else
+            (cd desktop/build/bin && zip -rq "../../../dist-desktop/${{ matrix.artifact }}" .)
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: dist-desktop/*
+          if-no-files-found: error
 
   docker:
     name: Publish Multi-Arch Docker Image (Docker Hub)
+    needs:
+      - prepare
+      - binaries
+      - desktop
+    if: needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -62,70 +287,124 @@ jobs:
         with:
           images: ${{ steps.registries.outputs.image }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref_name, 'v0.') }}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ !startsWith(needs.prepare.outputs.tag, 'v0.') }}
+            type=raw,value=latest,enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+      - name: Compute build timestamp
+        id: ts
+        shell: bash
+        run: echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ needs.prepare.outputs.version }}
             COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.ts.outputs.date }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  desktop:
-    name: Build Wails Desktop (${{ matrix.os }})
-    needs: goreleaser
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            platform: darwin/universal
-            tags: desktop
-            artifact: gemmux-desktop-darwin-universal.zip
-          - os: windows-latest
-            platform: windows/amd64
-            tags: desktop
-            artifact: gemmux-desktop-windows-amd64.zip
-          - os: ubuntu-24.04
-            platform: linux/amd64
-            tags: desktop,webkit2_41
-            artifact: gemmux-desktop-linux-amd64.tar.gz
-    runs-on: ${{ matrix.os }}
+  release:
+    name: Create Git Tag & Publish GitHub Release
+    needs:
+      - prepare
+      - binaries
+      - desktop
+      - docker
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-      - name: Install Linux GTK/WebKit dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
-      - name: Build embedded WebUI
-        working-directory: web
-        run: bun install && bun run build
-      - name: Install Wails CLI & build desktop bundle
-        working-directory: desktop
-        run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@latest
-          wails build -s -tags ${{ matrix.tags }} -platform ${{ matrix.platform }}
-      - name: Package & upload desktop artifact to release
+          fetch-depth: 0
+
+      - name: Extract changelog notes for version
+        id: notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         shell: bash
         run: |
-          mkdir -p dist-desktop
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            tar -czf "dist-desktop/${{ matrix.artifact }}" -C desktop/build/bin .
-          else
-            (cd desktop/build/bin && zip -r "../../../dist-desktop/${{ matrix.artifact }}" .)
+          set -euo pipefail
+          : > release_notes.md
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v ver="${VERSION}" '
+              index($0, "## [" ver "]") == 1 { found=1; next }
+              found && /^## \[/ { exit }
+              found && /^\[[^]]+\]:[[:space:]]+https?:\/\// { exit }
+              found { lines[++n] = $0 }
+              END {
+                start = 1
+                while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
+                end = n
+                while (end >= start && (lines[end] ~ /^[[:space:]]*$/ || lines[end] ~ /^---+[[:space:]]*$/)) end--
+                for (i = start; i <= end; i++) print lines[i]
+              }
+            ' CHANGELOG.md > release_notes.md
           fi
-      - uses: softprops/action-gh-release@v2
+          if [[ -s release_notes.md ]]; then
+            echo "body_path=release_notes.md" >> "$GITHUB_OUTPUT"
+            cat release_notes.md
+          else
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download server binaries
+        uses: actions/download-artifact@v4
         with:
-          tag_name: ${{ github.ref_name }}
-          files: dist-desktop/*
+          name: server-binaries
+          path: artifacts
+
+      - name: Download desktop bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: artifacts
+
+      - name: Generate checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          shopt -s nullglob
+          FILES=(*.tar.gz *.zip)
+          if [[ "${#FILES[@]}" -lt 6 ]]; then
+            echo "::error::Expected at least 6 release archives, found ${#FILES[@]}: ${FILES[*]}"
+            exit 1
+          fi
+          sha256sum -- "${FILES[@]}" > checksums.txt
+          cat checksums.txt
+
+      - name: Create and push annotated Git release tag
+        if: needs.prepare.outputs.needs_tag_push == 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git tag -a "${TAG}" "${COMMIT_SHA}" -m "GemMux ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: GemMux ${{ needs.prepare.outputs.tag }}
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/checksums.txt
