@@ -160,6 +160,21 @@ func (s *Scheduler) ResetDeadKeys() {
 	}
 }
 
+// ResetKey removes a single credential's health/cooldown record so it can be scheduled immediately.
+func (s *Scheduler) ResetKey(uniqueKey string) bool {
+	key := strings.TrimSpace(uniqueKey)
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.health[key]; !ok {
+		return false
+	}
+	delete(s.health, key)
+	return true
+}
+
 // Select chooses the best healthy upstream candidate satisfying all isolation constraints.
 func (s *Scheduler) Select(cfg *config.Config, c SelectConstraints) (Candidate, error) {
 	candidates := s.buildCandidates(cfg, c)

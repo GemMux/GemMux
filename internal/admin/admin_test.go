@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -949,5 +950,173 @@ func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
 	}
 	if states["vtx-good"] != "healthy" {
 		t.Fatalf("expected vtx-good health state healthy, got %q", states["vtx-good"])
+	}
+}
+
+func TestAdminHealthResetSingleAndBulk(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Upstreams.AIStudio = []config.AIStudioChannel{
+			{
+				ID:      "ais-pool",
+				Name:    "AI Studio Pool",
+				Enabled: true,
+				Keys: []config.AIStudioKey{
+					{ID: "k-dead", APIKey: "AIzaSyDeadKey111111", Enabled: true},
+					{ID: "k-cool", APIKey: "AIzaSyCoolKey222222", Enabled: true},
+				},
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	sched := scheduler.New()
+	cfg := cfgMgr.Get()
+	ch := &cfg.Upstreams.AIStudio[0]
+	cDead := scheduler.Candidate{BackendFamily: "aistudio", ChannelID: ch.ID, KeyID: "k-dead", AIStudioChannel: ch, AIStudioKey: &ch.Keys[0]}
+	cCool := scheduler.Candidate{BackendFamily: "aistudio", ChannelID: ch.ID, KeyID: "k-cool", AIStudioChannel: ch, AIStudioKey: &ch.Keys[1]}
+
+	sched.ReportFailure(cDead, http.StatusForbidden, nil, []byte("permission denied"))
+	sched.ReportFailure(cCool, http.StatusTooManyRequests, nil, []byte("rate limit per minute"))
+
+	h := New(cfgMgr, catalog.New(), sched, led, proxy.NewPool())
+
+	// 1. Reset only the cooled-down key via unique_key.
+	reqSingle := httptest.NewRequest(http.MethodPost, "/api/admin/v1/health/reset",
+		strings.NewReader(`{"unique_key":"aistudio:ais-pool:k-cool"}`))
+	reqSingle.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	recSingle := httptest.NewRecorder()
+	h.ServeHTTP(recSingle, reqSingle)
+	if recSingle.Code != http.StatusOK {
+		t.Fatalf("expected 200 on single health reset, got %d: %s", recSingle.Code, recSingle.Body.String())
+	}
+	var resp struct {
+		Health []scheduler.KeyHealthStatus `json:"health"`
+	}
+	if err := json.Unmarshal(recSingle.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	byKey := make(map[string]scheduler.KeyHealthStatus, len(resp.Health))
+	for _, st := range resp.Health {
+		byKey[st.UniqueKey] = st
+	}
+	if byKey[cCool.UniqueKey()].State != "unverified" {
+		t.Fatalf("expected k-cool reset to unverified, got %+v", byKey[cCool.UniqueKey()])
+	}
+	if byKey[cDead.UniqueKey()].State != "dead" {
+		t.Fatalf("expected k-dead to remain dead after single reset, got %+v", byKey[cDead.UniqueKey()])
+	}
+
+	// 2. Put k-cool back in rpm_cooldown, then reset all dead keys with empty body.
+	sched.ReportFailure(cCool, http.StatusTooManyRequests, nil, []byte("rate limit per minute"))
+	reqBulk := httptest.NewRequest(http.MethodPost, "/api/admin/v1/health/reset", nil)
+	reqBulk.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	recBulk := httptest.NewRecorder()
+	h.ServeHTTP(recBulk, reqBulk)
+	if recBulk.Code != http.StatusOK {
+		t.Fatalf("expected 200 on bulk health reset, got %d: %s", recBulk.Code, recBulk.Body.String())
+	}
+	resp.Health = nil
+	if err := json.Unmarshal(recBulk.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode bulk response: %v", err)
+	}
+	for _, st := range resp.Health {
+		byKey[st.UniqueKey] = st
+	}
+	if byKey[cDead.UniqueKey()].State != "unverified" {
+		t.Fatalf("expected k-dead cleared by bulk reset, got %+v", byKey[cDead.UniqueKey()])
+	}
+	if byKey[cCool.UniqueKey()].State != "rpm_cooldown" {
+		t.Fatalf("expected k-cool rpm_cooldown untouched by bulk dead reset, got %+v", byKey[cCool.UniqueKey()])
+	}
+}
+
+func TestAdminUsageFiltersAndPagination(t *testing.T) {
+	dir := t.TempDir()
+	cfgMgr, err := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	seed := []ledger.UsageLogEntry{
+		{RequestID: "req_1001", TokenID: "tok-a", ChannelID: "vtx-1", BackendFamily: "vertex", Model: "gemini-2.5-pro", StatusCode: 200, CostMicroUSD: 1000},
+		{RequestID: "req_1002", TokenID: "tok-b", ChannelID: "ais-1", BackendFamily: "aistudio", Model: "gemini-2.5-flash", StatusCode: 429, CostMicroUSD: 0},
+		{RequestID: "req_1003", TokenID: "tok-a", ChannelID: "vtx-1", BackendFamily: "vertex", Model: "gemini-2.5-pro", StatusCode: 200, CostMicroUSD: 2000},
+	}
+	for _, e := range seed {
+		ls, err := led.Reserve(e.TokenID, e.ChannelID, 0, false, config.BudgetConfig{}, config.BudgetConfig{})
+		if err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		ls.Settle(e)
+	}
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+
+	// Filter by token_id, channel_id, model, status_code, limit=1 -> returns newest match + next_before_id.
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/admin/v1/usage?token_id=tok-a&channel_id=vtx-1&model=gemini-2.5-pro&status_code=200&limit=1", nil)
+	req.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var page1 struct {
+		Logs         []ledger.UsageLogEntry `json:"logs"`
+		NextBeforeID int64                  `json:"next_before_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page1); err != nil {
+		t.Fatalf("decode page1: %v", err)
+	}
+	if len(page1.Logs) != 1 || page1.Logs[0].RequestID != "req_1003" || page1.NextBeforeID != page1.Logs[0].ID {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+
+	// Follow next_before_id cursor to page 2 -> returns req_1001 and omits next_before_id.
+	req2 := httptest.NewRequest(http.MethodGet,
+		"/api/admin/v1/usage?token_id=tok-a&channel_id=vtx-1&model=gemini-2.5-pro&status_code=200&limit=1&before_id="+strings.TrimSpace(strconv.FormatInt(page1.NextBeforeID, 10)), nil)
+	req2.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on page2, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var page2 struct {
+		Logs         []ledger.UsageLogEntry `json:"logs"`
+		NextBeforeID int64                  `json:"next_before_id"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &page2); err != nil {
+		t.Fatalf("decode page2: %v", err)
+	}
+	if len(page2.Logs) != 1 || page2.Logs[0].RequestID != "req_1001" || page2.NextBeforeID != 0 {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+
+	// Invalid status_code returns 400.
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/admin/v1/usage?status_code=notanumber", nil)
+	reqBad.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid status_code, got %d", recBad.Code)
 	}
 }

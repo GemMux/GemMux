@@ -528,3 +528,128 @@ func TestReaperAndCompleteBackgroundJobConcurrentRace(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryUsageFiltersAndCursorPagination(t *testing.T) {
+	l, err := Open(filepath.Join(t.TempDir(), "usage-filter.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer l.Close()
+
+	entries := []UsageLogEntry{
+		{
+			RequestID:        "req_alpha_001",
+			TokenID:          "tok-dev",
+			ChannelID:        "vertex-us",
+			BackendFamily:    "vertex",
+			Model:            "gemini-2.5-pro",
+			ServiceTier:      "standard",
+			PromptTokens:     1000,
+			CachedTokens:     200,
+			CacheWriteTokens: 50,
+			OutputTokens:     300,
+			ThinkingTokens:   450,
+			GroundingQueries: 2,
+			LiveAudioSeconds: 1.5,
+			LiveVideoSeconds: 0.5,
+			CostMicroUSD:     12345,
+			StatusCode:       200,
+			LatencyMS:        410,
+		},
+		{
+			RequestID:     "req_beta_002",
+			TokenID:       "tok-ci",
+			ChannelID:     "ais-free",
+			BackendFamily: "aistudio",
+			Model:         "gemini-2.5-flash",
+			ServiceTier:   "flex",
+			PromptTokens:  500,
+			OutputTokens:  100,
+			CostMicroUSD:  800,
+			StatusCode:    429,
+			LatencyMS:     90,
+		},
+		{
+			RequestID:     "req_alpha_003",
+			TokenID:       "tok-dev",
+			ChannelID:     "vertex-us",
+			BackendFamily: "vertex",
+			Model:         "gemini-2.5-pro",
+			ServiceTier:   "priority",
+			PromptTokens:  2000,
+			OutputTokens:  600,
+			CostMicroUSD:  25000,
+			StatusCode:    200,
+			LatencyMS:     820,
+		},
+		{
+			RequestID:     "req_gamma_004",
+			TokenID:       "tok-dev",
+			ChannelID:     "ais-free",
+			BackendFamily: "aistudio",
+			Model:         "gemini-2.5-flash",
+			ServiceTier:   "standard",
+			PromptTokens:  300,
+			OutputTokens:  80,
+			CostMicroUSD:  400,
+			StatusCode:    200,
+			LatencyMS:     150,
+		},
+	}
+
+	for _, e := range entries {
+		ls, err := l.Reserve(e.TokenID, e.ChannelID, 0, false, config.BudgetConfig{}, config.BudgetConfig{})
+		if err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		ls.Settle(e)
+	}
+
+	// 1. Combined filter: token_id + channel_id + model + status_code + request_id substring.
+	logs, nextID, err := l.QueryUsage(UsageQuery{
+		TokenID:    "tok-dev",
+		ChannelID:  "vertex-us",
+		Model:      "gemini-2.5-pro",
+		StatusCode: 200,
+		RequestID:  "alpha",
+		Limit:      10,
+	})
+	if err != nil {
+		t.Fatalf("QueryUsage combined: %v", err)
+	}
+	if len(logs) != 2 || nextID != 0 {
+		t.Fatalf("expected 2 matching logs with nextID=0, got len=%d nextID=%d", len(logs), nextID)
+	}
+	if logs[0].RequestID != "req_alpha_003" || logs[1].RequestID != "req_alpha_001" {
+		t.Fatalf("unexpected order: %q, %q", logs[0].RequestID, logs[1].RequestID)
+	}
+	// Verify all rich telemetry fields round-trip accurately.
+	if logs[1].CacheWriteTokens != 50 || logs[1].ThinkingTokens != 450 || logs[1].GroundingQueries != 2 || logs[1].LiveAudioSeconds != 1.5 || logs[1].LiveVideoSeconds != 0.5 {
+		t.Fatalf("rich usage telemetry lost: %+v", logs[1])
+	}
+
+	// 2. Cursor pagination across 2 pages of size 2.
+	page1, cursor1, err := l.QueryUsage(UsageQuery{Limit: 2})
+	if err != nil {
+		t.Fatalf("QueryUsage page1: %v", err)
+	}
+	if len(page1) != 2 || cursor1 != page1[1].ID || cursor1 <= 0 {
+		t.Fatalf("expected 2 rows and next cursor %d, got len=%d cursor=%d", page1[1].ID, len(page1), cursor1)
+	}
+	page2, cursor2, err := l.QueryUsage(UsageQuery{BeforeID: cursor1, Limit: 2})
+	if err != nil {
+		t.Fatalf("QueryUsage page2: %v", err)
+	}
+	if len(page2) != 2 || cursor2 != 0 {
+		t.Fatalf("expected 2 rows on final page with cursor=0, got len=%d cursor=%d", len(page2), cursor2)
+	}
+	if page2[0].ID >= page1[1].ID {
+		t.Fatalf("expected strictly decreasing IDs across pages: page1[1]=%d page2[0]=%d", page1[1].ID, page2[0].ID)
+	}
+
+	// 3. Status code filter alone.
+	errLogs, _, err := l.QueryUsage(UsageQuery{StatusCode: 429})
+	if err != nil || len(errLogs) != 1 || errLogs[0].RequestID != "req_beta_002" {
+		t.Fatalf("expected single 429 log, got len=%d err=%v", len(errLogs), err)
+	}
+}

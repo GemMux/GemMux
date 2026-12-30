@@ -1244,24 +1244,82 @@ func splitScopeKey(k string) (string, string) {
 	return "unknown", k
 }
 
-// RecentUsage returns the latest N usage logs for the Admin Console.
-func (l *Ledger) RecentUsage(limit int) ([]UsageLogEntry, error) {
-	if limit <= 0 || limit > 500 {
+// UsageQuery defines optional server-side filters and cursor pagination for usage_logs.
+type UsageQuery struct {
+	TokenID    string
+	ChannelID  string
+	Model      string
+	StatusCode int
+	RequestID  string
+	BeforeID   int64
+	Limit      int
+}
+
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+// QueryUsage returns usage logs matching optional filters ordered by newest id first,
+// along with nextBeforeID (> 0 when more rows exist for cursor pagination).
+func (l *Ledger) QueryUsage(q UsageQuery) ([]UsageLogEntry, int64, error) {
+	limit := q.Limit
+	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := l.db.Query(
-		l.q(`SELECT id, request_id, token_id, channel_id, backend_family, model, service_tier,
+	if limit > 500 {
+		limit = 500
+	}
+
+	var where []string
+	var args []any
+
+	if v := strings.TrimSpace(q.TokenID); v != "" {
+		where = append(where, "token_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.ChannelID); v != "" {
+		where = append(where, "channel_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Model); v != "" {
+		where = append(where, "model = ?")
+		args = append(args, v)
+	}
+	if q.StatusCode > 0 {
+		where = append(where, "status_code = ?")
+		args = append(args, q.StatusCode)
+	}
+	if v := strings.TrimSpace(q.RequestID); v != "" {
+		where = append(where, `request_id LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLikePattern(v)+"%")
+	}
+	if q.BeforeID > 0 {
+		where = append(where, "id < ?")
+		args = append(args, q.BeforeID)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`SELECT id, request_id, token_id, channel_id, backend_family, model, service_tier,
 		        prompt_tokens, cached_tokens, cache_write_tokens, output_tokens, thinking_tokens,
 		        grounding_queries, live_audio_seconds, live_video_seconds, cost_micro_usd,
 		        status_code, latency_ms, created_at
-		 FROM usage_logs ORDER BY id DESC LIMIT ?`), limit,
-	)
+		 FROM usage_logs`)
+	if len(where) > 0 {
+		sb.WriteString(" WHERE ")
+		sb.WriteString(strings.Join(where, " AND "))
+	}
+	sb.WriteString(" ORDER BY id DESC LIMIT ?")
+	args = append(args, limit+1)
+
+	rows, err := l.db.Query(l.q(sb.String()), args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
 	out := make([]UsageLogEntry, 0, limit)
+	hasMore := false
 	for rows.Next() {
 		var e UsageLogEntry
 		var ts int64
@@ -1271,10 +1329,31 @@ func (l *Ledger) RecentUsage(limit int) ([]UsageLogEntry, error) {
 			&e.GroundingQueries, &e.LiveAudioSeconds, &e.LiveVideoSeconds, &e.CostMicroUSD,
 			&e.StatusCode, &e.LatencyMS, &ts,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		e.CreatedAt = time.Unix(ts, 0).UTC()
+		if len(out) == limit {
+			hasMore = true
+			break
+		}
 		out = append(out, e)
 	}
-	return out, nil
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	var nextBeforeID int64
+	if hasMore && len(out) > 0 {
+		nextBeforeID = out[len(out)-1].ID
+	}
+	return out, nextBeforeID, nil
+}
+
+// RecentUsage returns the latest N usage logs for the Admin Console.
+func (l *Ledger) RecentUsage(limit int) ([]UsageLogEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	logs, _, err := l.QueryUsage(UsageQuery{Limit: limit})
+	return logs, err
 }

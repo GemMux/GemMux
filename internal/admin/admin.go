@@ -71,6 +71,7 @@ func (h *Handler) AttachV03Modules(wm *wasmhost.Manager, inj *desktop.Injector) 
 
 func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/admin/v1/dashboard", h.handleDashboard)
+	h.mux.HandleFunc("POST /api/admin/v1/health/reset", h.handleHealthReset)
 	h.mux.HandleFunc("GET /api/admin/v1/config", h.handleGetConfig)
 	h.mux.HandleFunc("PUT /api/admin/v1/config", h.handlePutConfig)
 	h.mux.HandleFunc("GET /api/admin/v1/config/yaml", h.handleGetYAML)
@@ -432,19 +433,76 @@ func (h *Handler) handlePricingSync(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
-	limit := 100
-	if q := r.URL.Query().Get("limit"); q != "" {
-		if n, err := strconv.Atoi(q); err == nil && n > 0 {
-			limit = n
+func (h *Handler) handleHealthReset(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UniqueKey string `json:"unique_key"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 	}
-	logs, err := h.ledger.RecentUsage(limit)
+	if key := strings.TrimSpace(req.UniqueKey); key != "" {
+		h.scheduler.ResetKey(key)
+	} else {
+		h.scheduler.ResetDeadKeys()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"health": h.scheduler.HealthSnapshot(h.cfgMgr.Get()),
+	})
+}
+
+func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
+	qv := r.URL.Query()
+	query := ledger.UsageQuery{
+		TokenID:   strings.TrimSpace(qv.Get("token_id")),
+		ChannelID: strings.TrimSpace(qv.Get("channel_id")),
+		Model:     strings.TrimSpace(qv.Get("model")),
+		RequestID: strings.TrimSpace(qv.Get("request_id")),
+		Limit:     100,
+	}
+	if raw := strings.TrimSpace(qv.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid limit parameter"})
+			return
+		}
+		query.Limit = n
+	}
+	if raw := strings.TrimSpace(qv.Get("status_code")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid status_code parameter"})
+			return
+		}
+		query.StatusCode = n
+	}
+	if raw := strings.TrimSpace(qv.Get("before_id")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid before_id parameter"})
+			return
+		}
+		query.BeforeID = n
+	}
+	logs, nextBeforeID, err := h.ledger.QueryUsage(query)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+	resp := map[string]any{"logs": logs}
+	if nextBeforeID > 0 {
+		resp["next_before_id"] = nextBeforeID
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type upstreamTestRequest struct {

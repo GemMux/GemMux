@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Check,
@@ -179,12 +179,64 @@ interface UsageLog {
   service_tier: string
   prompt_tokens: number
   cached_tokens: number
+  cache_write_tokens: number
   output_tokens: number
   thinking_tokens: number
+  grounding_queries: number
+  live_audio_seconds: number
+  live_video_seconds: number
   cost_micro_usd: number
   status_code: number
   latency_ms: number
   created_at: string
+}
+
+type ScopeViewMode = 'summary' | 'channel' | 'token'
+
+interface UsageFilters {
+  request_id: string
+  token_id: string
+  channel_id: string
+  model: string
+  status_code: string
+  limit: number
+}
+
+const DEFAULT_USAGE_FILTERS: UsageFilters = {
+  request_id: '',
+  token_id: '',
+  channel_id: '',
+  model: '',
+  status_code: '',
+  limit: 50,
+}
+
+function buildUsagePath(filters: UsageFilters, beforeID: number | null): string {
+  const params = new URLSearchParams()
+  params.set('limit', String(filters.limit || 50))
+  if (filters.request_id.trim()) params.set('request_id', filters.request_id.trim())
+  if (filters.token_id) params.set('token_id', filters.token_id)
+  if (filters.channel_id) params.set('channel_id', filters.channel_id)
+  if (filters.model) params.set('model', filters.model)
+  if (filters.status_code) params.set('status_code', filters.status_code)
+  if (beforeID && beforeID > 0) params.set('before_id', String(beforeID))
+  return `/api/admin/v1/usage?${params.toString()}`
+}
+
+function formatStatusLabel(code: number): string {
+  const labels: Record<number, string> = {
+    200: '200 OK',
+    400: '400 Bad Request',
+    401: '401 Unauthorized',
+    403: '403 Forbidden',
+    404: '404 Not Found',
+    429: '429 Rate Limit',
+    500: '500 Internal Error',
+    502: '502 Bad Gateway',
+    503: '503 Unavailable',
+    504: '504 Timeout',
+  }
+  return labels[code] || String(code)
 }
 
 interface ChannelBudgetConfig {
@@ -383,6 +435,23 @@ export default function App() {
   const [yamlLoading, setYamlLoading] = useState<boolean>(false)
   const [statusMsg, setStatusMsg] = useState<string>('')
   const [loading, setLoading] = useState<boolean>(false)
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(false)
+  const [scopeView, setScopeView] = useState<ScopeViewMode>('summary')
+  const [resettingKey, setResettingKey] = useState<string>('')
+  const [usageFilters, setUsageFilters] = useState<UsageFilters>(DEFAULT_USAGE_FILTERS)
+  const [requestIDInput, setRequestIDInput] = useState<string>('')
+  const [usageBeforeID, setUsageBeforeID] = useState<number | null>(null)
+  const [usageCursorStack, setUsageCursorStack] = useState<Array<number | null>>([])
+  const [usageNextBeforeID, setUsageNextBeforeID] = useState<number | null>(null)
+  const [usageLoading, setUsageLoading] = useState<boolean>(false)
+  const [selectedUsage, setSelectedUsage] = useState<UsageLog | null>(null)
+
+  const usageFiltersRef = useRef<UsageFilters>(usageFilters)
+  usageFiltersRef.current = usageFilters
+  const usageBeforeIDRef = useRef<number | null>(usageBeforeID)
+  usageBeforeIDRef.current = usageBeforeID
+  const overviewPollInFlightRef = useRef<boolean>(false)
+  const usageQueryInitializedRef = useRef<boolean>(false)
 
   // Model discovery state
   const [fetchedModels, setFetchedModels] = useState<Array<{ id: string; display_name: string; source: string }>>([])
@@ -430,6 +499,16 @@ export default function App() {
     setUpstreamFormError('')
     setNewlyCreatedToken(null)
     setStatusMsg('')
+    setAutoRefresh(false)
+    setScopeView('summary')
+    setResettingKey('')
+    setUsageFilters(DEFAULT_USAGE_FILTERS)
+    setRequestIDInput('')
+    setUsageBeforeID(null)
+    setUsageCursorStack([])
+    setUsageNextBeforeID(null)
+    setSelectedUsage(null)
+    usageQueryInitializedRef.current = false
   }, [])
 
   const apiFetch = useCallback(
@@ -451,6 +530,46 @@ export default function App() {
     [secret, clearSession],
   )
 
+  const fetchUsagePage = useCallback(
+    async (filters: UsageFilters, beforeID: number | null, overrideSecret?: string) => {
+      setUsageLoading(true)
+      try {
+        const res = await apiFetch(buildUsagePath(filters, beforeID), undefined, overrideSecret)
+        const uJson = await res.json()
+        setUsage(uJson.logs || [])
+        setUsageNextBeforeID(
+          typeof uJson.next_before_id === 'number' && uJson.next_before_id > 0 ? uJson.next_before_id : null,
+        )
+      } catch (err) {
+        setStatusMsg(`Failed to load usage logs: ${formatErrorMessage(err)}`)
+      } finally {
+        setUsageLoading(false)
+      }
+    },
+    [apiFetch],
+  )
+
+  const refreshOverview = useCallback(async () => {
+    if (overviewPollInFlightRef.current) return
+    overviewPollInFlightRef.current = true
+    try {
+      const [dRes, uRes] = await Promise.all([
+        apiFetch('/api/admin/v1/dashboard'),
+        apiFetch(buildUsagePath(usageFiltersRef.current, usageBeforeIDRef.current)),
+      ])
+      setDashboard(await dRes.json())
+      const uJson = await uRes.json()
+      setUsage(uJson.logs || [])
+      setUsageNextBeforeID(
+        typeof uJson.next_before_id === 'number' && uJson.next_before_id > 0 ? uJson.next_before_id : null,
+      )
+    } catch {
+      // Errors during background poll are surfaced via auth handler if 401
+    } finally {
+      overviewPollInFlightRef.current = false
+    }
+  }, [apiFetch])
+
   const refreshAll = useCallback(
     async (overrideSecret?: string) => {
       setLoading(true)
@@ -459,7 +578,7 @@ export default function App() {
           apiFetch('/api/admin/v1/dashboard', undefined, overrideSecret),
           apiFetch('/api/admin/v1/config', undefined, overrideSecret),
           apiFetch('/api/admin/v1/pricing', undefined, overrideSecret),
-          apiFetch('/api/admin/v1/usage?limit=50', undefined, overrideSecret),
+          apiFetch(buildUsagePath(usageFiltersRef.current, usageBeforeIDRef.current), undefined, overrideSecret),
           apiFetch('/api/admin/v1/live', undefined, overrideSecret),
           apiFetch('/api/admin/v1/files', undefined, overrideSecret),
           apiFetch('/api/admin/v1/plugins', undefined, overrideSecret),
@@ -475,6 +594,9 @@ export default function App() {
         }
         const uJson = await uRes.json()
         setUsage(uJson.logs || [])
+        setUsageNextBeforeID(
+          typeof uJson.next_before_id === 'number' && uJson.next_before_id > 0 ? uJson.next_before_id : null,
+        )
         const lJson = await lRes.json()
         setLiveSessions(lJson.sessions || [])
         setFilesStatus(await fRes.json())
@@ -484,6 +606,7 @@ export default function App() {
         setDesktopClients(cliJson.clients || [])
         setAuthed(true)
         setAuthError('')
+        usageQueryInitializedRef.current = true
       } catch (err) {
         setAuthError(err instanceof Error ? err.message : String(err))
       } finally {
@@ -518,6 +641,138 @@ export default function App() {
       setYamlText('')
     }
   }, [authed, tab, loadYAML])
+
+  // Debounce Request ID text input into usageFilters.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setUsageFilters((prev) => {
+        if (prev.request_id === requestIDInput) return prev
+        setUsageBeforeID(null)
+        setUsageCursorStack([])
+        return { ...prev, request_id: requestIDInput }
+      })
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [requestIDInput])
+
+  // Re-query usage logs whenever server-side filters or pagination cursor change.
+  useEffect(() => {
+    if (!authed || !usageQueryInitializedRef.current) return
+    void fetchUsagePage(usageFilters, usageBeforeID)
+  }, [authed, usageFilters, usageBeforeID, fetchUsagePage])
+
+  // Optional 5-second Auto-Refresh for Overview health, scopes, and active filtered usage query.
+  useEffect(() => {
+    if (!authed || !autoRefresh || tab !== 'overview') return
+    const intervalID = window.setInterval(() => {
+      void refreshOverview()
+    }, 5000)
+    return () => window.clearInterval(intervalID)
+  }, [authed, autoRefresh, tab, refreshOverview])
+
+  // Close Request Inspector on Escape or when leaving Overview.
+  useEffect(() => {
+    if (tab !== 'overview') {
+      setSelectedUsage(null)
+      return
+    }
+    if (!selectedUsage) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedUsage(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [tab, selectedUsage])
+
+  const resetHealthKey = async (uniqueKey?: string) => {
+    const marker = uniqueKey || '__ALL__'
+    setResettingKey(marker)
+    try {
+      const res = await apiFetch('/api/admin/v1/health/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(uniqueKey ? { unique_key: uniqueKey } : {}),
+      })
+      const data = await res.json()
+      setDashboard((prev) => (prev ? { ...prev, health: data.health || [] } : prev))
+      setStatusMsg(uniqueKey ? `Reset health for ${uniqueKey}` : 'Cleared all dead/invalid keys')
+    } catch (err) {
+      setStatusMsg(`Health reset failed: ${formatErrorMessage(err)}`)
+    } finally {
+      setResettingKey('')
+    }
+  }
+
+  const updateUsageFilter = <K extends keyof UsageFilters>(key: K, value: UsageFilters[K]) => {
+    setUsageBeforeID(null)
+    setUsageCursorStack([])
+    setUsageFilters((prev) => ({ ...prev, [key]: value }))
+  }
+
+  const clearUsageFilters = () => {
+    setRequestIDInput('')
+    setUsageBeforeID(null)
+    setUsageCursorStack([])
+    setUsageFilters(DEFAULT_USAGE_FILTERS)
+  }
+
+  const goToNextUsagePage = () => {
+    if (usageNextBeforeID === null) return
+    setUsageCursorStack((prev) => [...prev, usageBeforeID])
+    setUsageBeforeID(usageNextBeforeID)
+  }
+
+  const goToPrevUsagePage = () => {
+    if (usageCursorStack.length === 0) return
+    const prevCursor = usageCursorStack[usageCursorStack.length - 1]
+    setUsageCursorStack((prev) => prev.slice(0, -1))
+    setUsageBeforeID(prevCursor)
+  }
+
+  const tokenFilterOptions = useMemo(() => {
+    const ids = new Set<string>()
+    for (const t of cfg?.tokens || []) {
+      if (t.id) ids.add(t.id)
+    }
+    for (const s of dashboard?.scopes || []) {
+      if (s.scope_type === 'token' && s.scope_id) ids.add(s.scope_id)
+    }
+    for (const u of usage) {
+      if (u.token_id) ids.add(u.token_id)
+    }
+    if (usageFilters.token_id) ids.add(usageFilters.token_id)
+    return Array.from(ids).sort()
+  }, [cfg, dashboard, usage, usageFilters.token_id])
+
+  const channelFilterOptions = useMemo(() => {
+    const ids = new Set<string>()
+    for (const ch of cfg?.upstreams.aistudio || []) {
+      if (ch.id) ids.add(ch.id)
+    }
+    for (const ch of cfg?.upstreams.vertex || []) {
+      if (ch.id) ids.add(ch.id)
+    }
+    for (const s of dashboard?.scopes || []) {
+      if (s.scope_type === 'channel' && s.scope_id) ids.add(s.scope_id)
+    }
+    for (const u of usage) {
+      if (u.channel_id) ids.add(u.channel_id)
+    }
+    if (usageFilters.channel_id) ids.add(usageFilters.channel_id)
+    return Array.from(ids).sort()
+  }, [cfg, dashboard, usage, usageFilters.channel_id])
+
+  const modelFilterOptions = useMemo(() => {
+    const ids = new Set<string>()
+    for (const m of cfg?.models || []) {
+      if (m.id) ids.add(m.id)
+    }
+    for (const u of usage) {
+      if (u.model) ids.add(u.model)
+    }
+    if (usageFilters.model) ids.add(usageFilters.model)
+    return Array.from(ids).sort()
+  }, [cfg, usage, usageFilters.model])
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -1222,15 +1477,35 @@ export default function App() {
     )
   }
 
-  const totalDailyUSD = (dashboard?.scopes || [])
+  const channelScopes = (dashboard?.scopes || [])
     .filter((s) => s.scope_type === 'channel')
-    .reduce((acc, s) => acc + s.daily_spent_usd, 0)
-  const totalDepositUSD = (dashboard?.scopes || [])
-    .filter((s) => s.scope_type === 'channel')
-    .reduce((acc, s) => acc + s.inflight_deposit_usd, 0)
-  const totalInflight = (dashboard?.scopes || [])
-    .filter((s) => s.scope_type === 'channel')
-    .reduce((acc, s) => acc + s.inflight_concurrency + s.inflight_bg_concurrency, 0)
+    .sort((a, b) => a.scope_id.localeCompare(b.scope_id))
+  const tokenScopes = (dashboard?.scopes || [])
+    .filter((s) => s.scope_type === 'token')
+    .sort((a, b) => a.scope_id.localeCompare(b.scope_id))
+
+  const summarizeScopes = (list: ScopeStats[]) => ({
+    daily: list.reduce((acc, s) => acc + s.daily_spent_usd, 0),
+    monthly: list.reduce((acc, s) => acc + s.monthly_spent_usd, 0),
+    total: list.reduce((acc, s) => acc + s.total_spent_usd, 0),
+    deposit: list.reduce((acc, s) => acc + s.inflight_deposit_usd, 0),
+    sync: list.reduce((acc, s) => acc + s.inflight_concurrency, 0),
+    bg: list.reduce((acc, s) => acc + s.inflight_bg_concurrency, 0),
+  })
+
+  const channelTotals = summarizeScopes(channelScopes)
+  const tokenTotals = summarizeScopes(tokenScopes)
+  const totalDailyUSD = channelTotals.daily
+  const totalDepositUSD = channelTotals.deposit
+  const totalInflight = channelTotals.sync + channelTotals.bg
+  const deadKeyCount = (dashboard?.health || []).filter((h) => h.state === 'dead' || h.state === 'invalid').length
+  const hasActiveUsageFilters =
+    Boolean(usageFilters.request_id.trim()) ||
+    Boolean(usageFilters.token_id) ||
+    Boolean(usageFilters.channel_id) ||
+    Boolean(usageFilters.model) ||
+    Boolean(usageFilters.status_code) ||
+    usageFilters.limit !== DEFAULT_USAGE_FILTERS.limit
 
   const tabs: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
     { id: 'overview', label: 'Overview', icon: <Activity className="w-4 h-4" /> },
@@ -1259,10 +1534,23 @@ export default function App() {
             Base URL: <span className="text-slate-900">{origin}</span> (Fast-Path + Multi-Protocol + Hard Deposit Cap)
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           {statusMsg && (
             <span className="text-xs font-mono text-teal-800 border-l-2 border-teal-600 pl-2.5">{statusMsg}</span>
           )}
+          <button
+            type="button"
+            aria-pressed={autoRefresh}
+            onClick={() => setAutoRefresh((v) => !v)}
+            className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-mono transition-colors cursor-pointer ${
+              autoRefresh
+                ? 'border-blue-700 bg-blue-50/70 text-blue-800 hover:bg-blue-50'
+                : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900 hover:border-slate-900'
+            }`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${autoRefresh ? 'bg-blue-700' : 'bg-slate-400'}`} />
+            {autoRefresh ? 'Auto-Refresh: 5s' : 'Auto-Refresh: Off'}
+          </button>
           <button
             onClick={() => void refreshAll()}
             disabled={loading}
@@ -1320,11 +1608,139 @@ export default function App() {
               />
             </section>
 
+            <section aria-label="Scope Budgets" className="space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-200">
+                <div className="flex items-center gap-5 text-xs font-medium">
+                  <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-500 mr-1">
+                    Scope Budgets
+                  </span>
+                  <button
+                    type="button"
+                    aria-current={scopeView === 'summary' ? 'true' : undefined}
+                    onClick={() => setScopeView('summary')}
+                    className={`py-2 border-b-2 transition-colors cursor-pointer ${
+                      scopeView === 'summary'
+                        ? 'border-blue-700 text-blue-700 font-semibold'
+                        : 'border-transparent text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    Summary
+                  </button>
+                  <span className="text-slate-300">|</span>
+                  <button
+                    type="button"
+                    aria-current={scopeView === 'channel' ? 'true' : undefined}
+                    onClick={() => setScopeView('channel')}
+                    className={`py-2 border-b-2 transition-colors cursor-pointer ${
+                      scopeView === 'channel'
+                        ? 'border-blue-700 text-blue-700 font-semibold'
+                        : 'border-transparent text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    By Channel ({channelScopes.length})
+                  </button>
+                  <span className="text-slate-300">|</span>
+                  <button
+                    type="button"
+                    aria-current={scopeView === 'token' ? 'true' : undefined}
+                    onClick={() => setScopeView('token')}
+                    className={`py-2 border-b-2 transition-colors cursor-pointer ${
+                      scopeView === 'token'
+                        ? 'border-blue-700 text-blue-700 font-semibold'
+                        : 'border-transparent text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    By Token ({tokenScopes.length})
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-200">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 font-mono text-slate-600 font-semibold">
+                      <th className="py-2 px-4">Scope</th>
+                      <th className="py-2 px-4 text-right">Daily Spend</th>
+                      <th className="py-2 px-4 text-right">Monthly Spend</th>
+                      <th className="py-2 px-4 text-right">Total Spend</th>
+                      <th className="py-2 px-4 text-right">Inflight Deposit</th>
+                      <th className="py-2 px-4 text-right">Sync / BG Slots</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 font-mono">
+                    {scopeView === 'summary' ? (
+                      <>
+                        <tr className="hover:bg-slate-50/60">
+                          <td className="py-2 px-4 font-medium text-slate-900">
+                            All Channels <span className="text-slate-400">({channelScopes.length})</span>
+                          </td>
+                          <td className="py-2 px-4 text-right text-slate-800">${channelTotals.daily.toFixed(4)}</td>
+                          <td className="py-2 px-4 text-right text-slate-800">${channelTotals.monthly.toFixed(4)}</td>
+                          <td className="py-2 px-4 text-right text-slate-900 font-semibold">
+                            ${channelTotals.total.toFixed(4)}
+                          </td>
+                          <td className="py-2 px-4 text-right text-teal-700">${channelTotals.deposit.toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right text-slate-600">
+                            {channelTotals.sync} / {channelTotals.bg}
+                          </td>
+                        </tr>
+                        <tr className="hover:bg-slate-50/60">
+                          <td className="py-2 px-4 font-medium text-slate-900">
+                            All Tokens <span className="text-slate-400">({tokenScopes.length})</span>
+                          </td>
+                          <td className="py-2 px-4 text-right text-slate-800">${tokenTotals.daily.toFixed(4)}</td>
+                          <td className="py-2 px-4 text-right text-slate-800">${tokenTotals.monthly.toFixed(4)}</td>
+                          <td className="py-2 px-4 text-right text-slate-900 font-semibold">
+                            ${tokenTotals.total.toFixed(4)}
+                          </td>
+                          <td className="py-2 px-4 text-right text-teal-700">${tokenTotals.deposit.toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right text-slate-600">
+                            {tokenTotals.sync} / {tokenTotals.bg}
+                          </td>
+                        </tr>
+                      </>
+                    ) : (scopeView === 'channel' ? channelScopes : tokenScopes).length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-3 px-4 text-slate-500">
+                          No {scopeView} spend or concurrency recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      (scopeView === 'channel' ? channelScopes : tokenScopes).map((s) => (
+                        <tr key={`${s.scope_type}:${s.scope_id}`} className="hover:bg-slate-50/60">
+                          <td className="py-2 px-4 font-medium text-slate-900">{s.scope_id}</td>
+                          <td className="py-2 px-4 text-right text-slate-800">${s.daily_spent_usd.toFixed(4)}</td>
+                          <td className="py-2 px-4 text-right text-slate-800">${s.monthly_spent_usd.toFixed(4)}</td>
+                          <td className="py-2 px-4 text-right text-slate-900 font-semibold">
+                            ${s.total_spent_usd.toFixed(4)}
+                          </td>
+                          <td className="py-2 px-4 text-right text-teal-700">${s.inflight_deposit_usd.toFixed(2)}</td>
+                          <td className="py-2 px-4 text-right text-slate-600">
+                            {s.inflight_concurrency} / {s.inflight_bg_concurrency}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
             <section>
-              <h2 className="text-lg font-bold mb-3 flex items-center gap-2">
-                <ShieldAlert className="w-4 h-4 text-blue-700" />
-                Passive Key Pool Health
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <h2 className="text-lg font-bold flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-blue-700" />
+                  Passive Key Pool Health
+                </h2>
+                <button
+                  type="button"
+                  disabled={deadKeyCount === 0 || resettingKey !== ''}
+                  onClick={() => void resetHealthKey()}
+                  className="px-3 py-1 text-xs font-mono border border-slate-300 bg-white text-slate-700 hover:border-slate-900 hover:text-slate-900 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {resettingKey === '__ALL__' ? 'Resetting…' : `Reset All Dead${deadKeyCount > 0 ? ` (${deadKeyCount})` : ''}`}
+                </button>
+              </div>
               <div className="overflow-x-auto border-t-2 border-b-2 border-slate-900">
                 <table className="w-full text-sm">
                   <thead>
@@ -1333,13 +1749,15 @@ export default function App() {
                       <th className="py-2.5 pr-4">Channel</th>
                       <th className="py-2.5 pr-4">Key ID</th>
                       <th className="py-2.5 pr-4">State</th>
-                      <th className="py-2.5">Detail / Cooldown Until</th>
+                      <th className="py-2.5 pr-4">Detail / Cooldown Until</th>
+                      <th className="py-2.5 pr-4 text-right">Errors</th>
+                      <th className="py-2.5 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody>
                     {dashboard.health.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-5">
+                        <td colSpan={7} className="py-5">
                           <div className="flex flex-wrap items-center justify-between gap-4">
                             <span className="text-slate-600 font-mono text-xs">
                               No upstream credentials configured yet. Add an AI Studio or Vertex AI channel to begin routing.
@@ -1364,43 +1782,189 @@ export default function App() {
                         </td>
                       </tr>
                     ) : (
-                      dashboard.health.map((h) => (
-                        <tr key={h.unique_key} className="border-b border-slate-200 last:border-0">
-                          <td className="py-2.5 pr-4 font-mono text-xs uppercase">{h.backend_family}</td>
-                          <td className="py-2.5 pr-4 font-mono text-xs">{h.channel_id}</td>
-                          <td className="py-2.5 pr-4 font-mono text-xs">{h.key_id}</td>
-                          <td className="py-2.5 pr-4">
-                            <span
-                              className={`font-mono text-xs font-semibold ${
-                                h.state === 'healthy'
-                                  ? 'text-teal-700'
-                                  : h.state === 'unverified'
-                                    ? 'text-slate-500'
-                                    : h.state === 'invalid' || h.state === 'dead'
-                                      ? 'text-red-700'
-                                      : 'text-amber-700'
-                              }`}
-                            >
-                              {h.state}
-                            </span>
-                          </td>
-                          <td className="py-2.5 font-mono text-xs text-slate-600">
-                            {h.reason || (h.state === 'healthy' ? 'Ready' : h.state === 'unverified' ? 'Not yet tested' : 'Needs attention')}{' '}
-                            {h.cooldown_until ? `(${h.cooldown_until})` : ''}
-                          </td>
-                        </tr>
-                      ))
+                      dashboard.health.map((h) => {
+                        const isDeadOrInvalid = h.state === 'dead' || h.state === 'invalid'
+                        const isCooledDown = h.state === 'rpm_cooldown' || h.state === 'rpd_sleep'
+                        const isBusy = resettingKey === h.unique_key
+                        return (
+                          <tr key={h.unique_key} className="border-b border-slate-200 last:border-0 hover:bg-slate-50/60">
+                            <td className="py-2.5 pr-4 font-mono text-xs uppercase">{h.backend_family}</td>
+                            <td className="py-2.5 pr-4 font-mono text-xs">{h.channel_id}</td>
+                            <td className="py-2.5 pr-4 font-mono text-xs">{h.key_id}</td>
+                            <td className="py-2.5 pr-4">
+                              <span
+                                className={`font-mono text-xs font-semibold ${
+                                  h.state === 'healthy'
+                                    ? 'text-teal-700'
+                                    : h.state === 'unverified'
+                                      ? 'text-slate-500'
+                                      : isDeadOrInvalid
+                                        ? 'text-red-700'
+                                        : 'text-amber-700'
+                                }`}
+                              >
+                                {h.state}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-4 font-mono text-xs text-slate-600">
+                              {h.reason || (h.state === 'healthy' ? 'Ready' : h.state === 'unverified' ? 'Not yet tested' : 'Needs attention')}{' '}
+                              {h.cooldown_until ? `(${h.cooldown_until.replace('T', ' ').slice(0, 19)} UTC)` : ''}
+                            </td>
+                            <td className="py-2.5 pr-4 font-mono text-xs text-right text-slate-700">
+                              {h.error_streak ?? 0}
+                            </td>
+                            <td className="py-2.5 text-right">
+                              {isDeadOrInvalid ? (
+                                <button
+                                  type="button"
+                                  disabled={resettingKey !== ''}
+                                  onClick={() => void resetHealthKey(h.unique_key)}
+                                  className="px-2 py-0.5 text-[11px] font-mono whitespace-nowrap text-red-700 border border-red-300 bg-white hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  {isBusy ? 'Resetting…' : 'Reset Key'}
+                                </button>
+                              ) : isCooledDown ? (
+                                <button
+                                  type="button"
+                                  disabled={resettingKey !== ''}
+                                  onClick={() => void resetHealthKey(h.unique_key)}
+                                  className="px-2 py-0.5 text-[11px] font-mono whitespace-nowrap text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 hover:border-slate-900 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  {isBusy ? 'Clearing…' : 'Clear Cooldown'}
+                                </button>
+                              ) : (
+                                <span className="font-mono text-xs text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        )
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
             </section>
 
-            <section>
-              <h2 className="text-lg font-bold mb-3 flex items-center gap-2">
-                <Database className="w-4 h-4 text-teal-700" />
-                Recent Settled Usage Ledger (SQLite WAL)
-              </h2>
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-bold flex items-center gap-2">
+                  <Database className="w-4 h-4 text-teal-700" />
+                  Settled Usage Ledger (SQLite WAL)
+                </h2>
+                <span className="font-mono text-xs text-slate-500">
+                  {usageLoading ? 'Loading…' : `Showing ${usage.length} row${usage.length === 1 ? '' : 's'} · Click row to inspect`}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 border border-slate-200 bg-slate-50/50 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    aria-label="Search Request ID"
+                    value={requestIDInput}
+                    onChange={(e) => setRequestIDInput(e.target.value)}
+                    placeholder="Search Request ID..."
+                    className="w-44 px-2.5 py-1 text-xs font-mono border border-slate-300 bg-white text-slate-800 placeholder-slate-400 focus:border-blue-700 focus:outline-none"
+                  />
+                  <select
+                    aria-label="Filter by Token"
+                    value={usageFilters.token_id}
+                    onChange={(e) => updateUsageFilter('token_id', e.target.value)}
+                    className="px-2.5 py-1 text-xs font-mono border border-slate-300 bg-white text-slate-700 focus:border-blue-700 focus:outline-none"
+                  >
+                    <option value="">Token: All</option>
+                    {tokenFilterOptions.map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Filter by Channel"
+                    value={usageFilters.channel_id}
+                    onChange={(e) => updateUsageFilter('channel_id', e.target.value)}
+                    className="px-2.5 py-1 text-xs font-mono border border-slate-300 bg-white text-slate-700 focus:border-blue-700 focus:outline-none"
+                  >
+                    <option value="">Channel: All</option>
+                    {channelFilterOptions.map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Filter by Model"
+                    value={usageFilters.model}
+                    onChange={(e) => updateUsageFilter('model', e.target.value)}
+                    className="px-2.5 py-1 text-xs font-mono border border-slate-300 bg-white text-slate-700 focus:border-blue-700 focus:outline-none"
+                  >
+                    <option value="">Model: All</option>
+                    {modelFilterOptions.map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Filter by Status"
+                    value={usageFilters.status_code}
+                    onChange={(e) => updateUsageFilter('status_code', e.target.value)}
+                    className="px-2.5 py-1 text-xs font-mono border border-slate-300 bg-white text-slate-700 focus:border-blue-700 focus:outline-none"
+                  >
+                    <option value="">Status: All</option>
+                    <option value="200">200 OK</option>
+                    <option value="400">400 Bad Request</option>
+                    <option value="401">401 Unauthorized</option>
+                    <option value="403">403 Forbidden</option>
+                    <option value="429">429 Rate Limit</option>
+                    <option value="500">500 Internal Error</option>
+                    <option value="502">502 Bad Gateway</option>
+                    <option value="503">503 Unavailable</option>
+                  </select>
+                  <select
+                    aria-label="Page Size"
+                    value={usageFilters.limit}
+                    onChange={(e) => updateUsageFilter('limit', Number(e.target.value))}
+                    className="px-2 py-1 text-xs font-mono border border-slate-300 bg-white text-slate-700 focus:border-blue-700 focus:outline-none"
+                  >
+                    <option value={25}>25 / page</option>
+                    <option value={50}>50 / page</option>
+                    <option value={100}>100 / page</option>
+                    <option value={250}>250 / page</option>
+                    <option value={500}>500 / page</option>
+                  </select>
+                  {hasActiveUsageFilters && (
+                    <button
+                      type="button"
+                      onClick={clearUsageFilters}
+                      className="px-2 py-1 text-xs font-mono text-slate-600 hover:text-slate-900 border border-slate-300 bg-white hover:border-slate-900 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 font-mono">
+                  <span className="text-[11px] text-slate-500 mr-1">Page {usageCursorStack.length + 1}</span>
+                  <button
+                    type="button"
+                    disabled={usageCursorStack.length === 0 || usageLoading}
+                    onClick={goToPrevUsagePage}
+                    className="px-2.5 py-1 text-xs border border-slate-300 bg-white text-slate-700 hover:border-slate-900 cursor-pointer disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={usageNextBeforeID === null || usageLoading}
+                    onClick={goToNextUsagePage}
+                    className="px-2.5 py-1 text-xs border border-slate-300 bg-white text-slate-700 hover:border-slate-900 cursor-pointer disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+
               <div className="overflow-x-auto border-t-2 border-b-2 border-slate-900">
                 <table className="w-full text-sm">
                   <thead>
@@ -1418,32 +1982,187 @@ export default function App() {
                     {usage.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="py-4 text-slate-500 font-mono text-xs">
-                          No requests settled yet.
+                          {hasActiveUsageFilters ? 'No settled requests match the active filters.' : 'No requests settled yet.'}
                         </td>
                       </tr>
                     ) : (
-                      usage.map((u) => (
-                        <tr key={u.id} className="border-b border-slate-200 last:border-0 font-mono text-xs">
-                          <td className="py-2 pr-4 text-slate-600">{u.created_at.replace('T', ' ').slice(0, 19)}</td>
-                          <td className="py-2 pr-4">{u.token_id}</td>
-                          <td className="py-2 pr-4">
-                            {u.channel_id} <span className="text-slate-400">({u.backend_family})</span>
-                          </td>
-                          <td className="py-2 pr-4 text-blue-800">{u.model}</td>
-                          <td className="py-2 pr-4 text-right">
-                            {u.prompt_tokens} / {u.cached_tokens} / {u.output_tokens + u.thinking_tokens}
-                          </td>
-                          <td className="py-2 pr-4 text-right text-slate-900 font-semibold">
-                            ${(u.cost_micro_usd / 1_000_000).toFixed(6)}
-                          </td>
-                          <td className="py-2 text-right text-slate-600">{u.latency_ms} ms</td>
-                        </tr>
-                      ))
+                      usage.map((u) => {
+                        const isSelected = selectedUsage?.id === u.id
+                        return (
+                          <tr
+                            key={u.id}
+                            aria-selected={isSelected}
+                            onClick={() => setSelectedUsage(u)}
+                            className={`border-b border-slate-200 last:border-0 font-mono text-xs cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-blue-50/70 border-l-2 border-l-blue-700'
+                                : 'hover:bg-slate-50/70'
+                            }`}
+                          >
+                            <td className={`py-2 pr-4 ${isSelected ? 'pl-2 text-blue-800 font-semibold' : 'text-slate-600'}`}>
+                              {u.created_at.replace('T', ' ').slice(0, 19)}
+                            </td>
+                            <td className={`py-2 pr-4 ${isSelected ? 'text-slate-900 font-semibold' : ''}`}>{u.token_id}</td>
+                            <td className="py-2 pr-4">
+                              {u.channel_id} <span className="text-slate-400">({u.backend_family})</span>
+                            </td>
+                            <td className={`py-2 pr-4 text-blue-800 ${isSelected ? 'font-semibold' : ''}`}>{u.model}</td>
+                            <td className="py-2 pr-4 text-right">
+                              {u.prompt_tokens.toLocaleString()} / {u.cached_tokens.toLocaleString()} /{' '}
+                              {(u.output_tokens + u.thinking_tokens).toLocaleString()}
+                            </td>
+                            <td className={`py-2 pr-4 text-right font-semibold ${isSelected ? 'text-blue-800' : 'text-slate-900'}`}>
+                              ${(u.cost_micro_usd / 1_000_000).toFixed(6)}
+                            </td>
+                            <td className="py-2 text-right text-slate-600">{u.latency_ms.toLocaleString()} ms</td>
+                          </tr>
+                        )
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
             </section>
+
+            {selectedUsage && (
+              <aside
+                aria-label="Request Inspector"
+                className="fixed top-0 right-0 h-full w-[420px] max-w-full bg-white border-l-2 border-slate-900 z-30 flex flex-col justify-between"
+              >
+                <div className="flex-1 overflow-y-auto">
+                  <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between sticky top-0 bg-white">
+                    <h3 className="text-sm font-bold tracking-tight text-slate-900">Request Inspector</h3>
+                    <button
+                      type="button"
+                      aria-label="Close Inspector"
+                      onClick={() => setSelectedUsage(null)}
+                      className="text-xs font-mono text-slate-500 hover:text-slate-900 border border-slate-300 px-2 py-0.5 cursor-pointer"
+                    >
+                      ESC
+                    </button>
+                  </div>
+                  <div className="px-6 py-3 divide-y divide-slate-200 text-xs font-mono">
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Request ID</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-slate-900 font-semibold truncate">{selectedUsage.request_id || '—'}</span>
+                        {selectedUsage.request_id && (
+                          <button
+                            type="button"
+                            onClick={() => copyText(selectedUsage.request_id)}
+                            className="px-1.5 py-0.5 text-[11px] font-sans border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
+                          >
+                            {copied === selectedUsage.request_id ? 'Copied' : 'Copy'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Log ID</span>
+                      <span className="text-slate-900">#{selectedUsage.id}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Time (UTC)</span>
+                      <span className="text-slate-900">{selectedUsage.created_at.replace('T', ' ').slice(0, 19)}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Status</span>
+                      <span
+                        className={`font-semibold ${
+                          selectedUsage.status_code >= 200 && selectedUsage.status_code < 300
+                            ? 'text-teal-700'
+                            : selectedUsage.status_code >= 400 && selectedUsage.status_code < 500
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                        }`}
+                      >
+                        {formatStatusLabel(selectedUsage.status_code)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Token</span>
+                      <span className="text-slate-900">{selectedUsage.token_id || '—'}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Channel</span>
+                      <span className="text-slate-900">{selectedUsage.channel_id || '—'}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Backend Family</span>
+                      <span className="text-slate-900 uppercase">{selectedUsage.backend_family || '—'}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Model</span>
+                      <span className="text-blue-800 font-semibold">{selectedUsage.model}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Service Tier</span>
+                      <span className="text-slate-900">{selectedUsage.service_tier || 'standard'}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Prompt Tokens</span>
+                      <span className="text-slate-900">{selectedUsage.prompt_tokens.toLocaleString()}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Cached Tokens</span>
+                      <span className="text-slate-900">{selectedUsage.cached_tokens.toLocaleString()}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Cache Write Tokens</span>
+                      <span className="text-slate-900">{(selectedUsage.cache_write_tokens ?? 0).toLocaleString()}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Output Tokens</span>
+                      <span className="text-slate-900">{selectedUsage.output_tokens.toLocaleString()}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Thinking Tokens</span>
+                      <span className="text-slate-900">{selectedUsage.thinking_tokens.toLocaleString()}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Grounding Queries</span>
+                      <span className="text-slate-900">{(selectedUsage.grounding_queries ?? 0).toLocaleString()}</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Live Audio</span>
+                      <span className="text-slate-900">{(selectedUsage.live_audio_seconds ?? 0).toFixed(1)}s</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Live Video</span>
+                      <span className="text-slate-900">{(selectedUsage.live_video_seconds ?? 0).toFixed(1)}s</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Latency</span>
+                      <span className="text-slate-900">{selectedUsage.latency_ms.toLocaleString()} ms</span>
+                    </div>
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-sans">Cost</span>
+                      <span className="text-blue-800 font-bold">
+                        ${(selectedUsage.cost_micro_usd / 1_000_000).toFixed(6)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div className="px-6 py-4 border-t border-slate-200 flex items-center gap-3 bg-white">
+                  <button
+                    type="button"
+                    disabled={!selectedUsage.token_id}
+                    onClick={() => updateUsageFilter('token_id', selectedUsage.token_id)}
+                    className="flex-1 text-center py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 hover:border-slate-900 cursor-pointer disabled:opacity-45"
+                  >
+                    Filter by Token
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!selectedUsage.channel_id}
+                    onClick={() => updateUsageFilter('channel_id', selectedUsage.channel_id)}
+                    className="flex-1 text-center py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 hover:border-slate-900 cursor-pointer disabled:opacity-45"
+                  >
+                    Filter by Channel
+                  </button>
+                </div>
+              </aside>
+            )}
           </div>
         )}
 
