@@ -661,3 +661,101 @@ tokens:
 		}
 	})
 }
+
+func TestValidateRejectsPlaceholderKeysAndMissingCredentialsFile(t *testing.T) {
+	t.Run("rejects enabled AI Studio placeholder key", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Upstreams.AIStudio = []AIStudioChannel{
+			{
+				ID:      "ais-example",
+				Name:    "Example Pool",
+				Enabled: true,
+				Keys: []AIStudioKey{
+					{ID: "free-key-1", APIKey: "AIzaSy-REPLACE-ME", Enabled: true},
+				},
+			},
+		}
+		cfg.ApplyDefaults()
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "placeholder") {
+			t.Fatalf("expected placeholder validation error, got %v", err)
+		}
+	})
+
+	t.Run("allows disabled AI Studio channel with placeholder key", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Upstreams.AIStudio = []AIStudioChannel{
+			{
+				ID:      "ais-disabled",
+				Name:    "Disabled Pool",
+				Enabled: false,
+				Keys: []AIStudioKey{
+					{ID: "free-key-1", APIKey: "AIzaSy-REPLACE-ME", Enabled: true},
+				},
+			},
+		}
+		cfg.ApplyDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected disabled channel to pass validation, got %v", err)
+		}
+	})
+
+	t.Run("rejects enabled Vertex service_account with missing credentials_file", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Upstreams.Vertex = []VertexChannel{
+			{
+				ID:              "vtx-missing",
+				Name:            "Vertex Missing SA",
+				Enabled:         true,
+				ProjectID:       "demo-proj",
+				AuthType:        "service_account",
+				CredentialsFile: filepath.Join(t.TempDir(), "does-not-exist.json"),
+			},
+		}
+		cfg.ApplyDefaults()
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "credentials_file") {
+			t.Fatalf("expected missing credentials_file validation error, got %v", err)
+		}
+	})
+
+	t.Run("accepts enabled Vertex service_account when credentials_file exists", func(t *testing.T) {
+		saPath := filepath.Join(t.TempDir(), "sa.json")
+		if err := os.WriteFile(saPath, []byte(`{"type":"service_account"}`), 0o600); err != nil {
+			t.Fatalf("write sa.json: %v", err)
+		}
+		cfg := DefaultConfig()
+		cfg.Upstreams.Vertex = []VertexChannel{
+			{
+				ID:              "vtx-ok",
+				Name:            "Vertex OK",
+				Enabled:         true,
+				ProjectID:       "demo-proj",
+				AuthType:        "service_account",
+				CredentialsFile: saPath,
+			},
+		}
+		cfg.ApplyDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected existing credentials_file to pass validation, got %v", err)
+		}
+	})
+
+	t.Run("rejects enabled Vertex express with placeholder key", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Upstreams.Vertex = []VertexChannel{
+			{
+				ID:            "vtx-exp",
+				Name:          "Vertex Express",
+				Enabled:       true,
+				AuthType:      "express",
+				ExpressAPIKey: "AIzaSy-REPLACE-ME",
+			},
+		}
+		cfg.ApplyDefaults()
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "placeholder") {
+			t.Fatalf("expected placeholder express key error, got %v", err)
+		}
+	})
+}

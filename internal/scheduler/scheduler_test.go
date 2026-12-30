@@ -84,3 +84,87 @@ func TestSchedulerRPDvsRPMAndThoughtSignatureIsolation(t *testing.T) {
 		t.Fatalf("expected ErrNoAvailableCandidate when pinned to aistudio and all aistudio keys are cooling down")
 	}
 }
+
+func TestSchedulerHealthStartsUnverifiedAndTracksProbesAndInvalid(t *testing.T) {
+	cfg := &config.Config{
+		Upstreams: config.UpstreamsConfig{
+			AIStudio: []config.AIStudioChannel{
+				{
+					ID:      "ais-1",
+					Enabled: true,
+					Keys: []config.AIStudioKey{
+						{ID: "k-real", APIKey: "AIzaSyRealKey123456", Enabled: true},
+						{ID: "k-placeholder", APIKey: "AIzaSy-REPLACE-ME", Enabled: true},
+					},
+				},
+			},
+			Vertex: []config.VertexChannel{
+				{
+					ID:              "vtx-missing",
+					Enabled:         true,
+					ProjectID:       "demo-proj",
+					AuthType:        "service_account",
+					CredentialsFile: "/nonexistent/path/service-account.json",
+				},
+			},
+		},
+	}
+
+	s := New()
+	snap := s.HealthSnapshot(cfg)
+	stateByKey := make(map[string]KeyHealthStatus, len(snap))
+	for _, st := range snap {
+		stateByKey[st.UniqueKey] = st
+	}
+
+	if got := stateByKey["aistudio:ais-1:k-real"].State; got != "unverified" {
+		t.Fatalf("expected untested key to start unverified, got %q", got)
+	}
+	if got := stateByKey["aistudio:ais-1:k-placeholder"].State; got != "invalid" {
+		t.Fatalf("expected placeholder key to be invalid, got %q", got)
+	}
+	if got := stateByKey["vertex:vtx-missing:vertex-default"].State; got != "invalid" {
+		t.Fatalf("expected missing credentials_file vertex channel to be invalid, got %q", got)
+	}
+
+	// Passing probe transitions key from unverified -> healthy.
+	cand := Candidate{
+		BackendFamily:   "aistudio",
+		ChannelID:       "ais-1",
+		KeyID:           "k-real",
+		AIStudioChannel: &cfg.Upstreams.AIStudio[0],
+		AIStudioKey:     &cfg.Upstreams.AIStudio[0].Keys[0],
+	}
+	s.ReportProbeSuccess(cand, "Verified (42 ms · 10 models)")
+	snap = s.HealthSnapshot(cfg)
+	for _, st := range snap {
+		if st.UniqueKey == cand.UniqueKey() && st.State != "healthy" {
+			t.Fatalf("expected healthy after ReportProbeSuccess, got %q", st.State)
+		}
+	}
+
+	// Rotating the API key resets verification state back to unverified.
+	cfg.Upstreams.AIStudio[0].Keys[0].APIKey = "AIzaSyRotatedKey99999"
+	snap = s.HealthSnapshot(cfg)
+	for _, st := range snap {
+		if st.UniqueKey == cand.UniqueKey() && st.State != "unverified" {
+			t.Fatalf("expected unverified after key rotation, got %q", st.State)
+		}
+	}
+
+	// Failed probe marks key invalid; ResetDeadKeys clears invalid state.
+	s.ReportProbeFailure(cand, "HTTP 401 unauthorized")
+	snap = s.HealthSnapshot(cfg)
+	for _, st := range snap {
+		if st.UniqueKey == cand.UniqueKey() && st.State != "invalid" {
+			t.Fatalf("expected invalid after ReportProbeFailure, got %q", st.State)
+		}
+	}
+	s.ResetDeadKeys()
+	snap = s.HealthSnapshot(cfg)
+	for _, st := range snap {
+		if st.UniqueKey == cand.UniqueKey() && st.State != "unverified" {
+			t.Fatalf("expected unverified after ResetDeadKeys, got %q", st.State)
+		}
+	}
+}

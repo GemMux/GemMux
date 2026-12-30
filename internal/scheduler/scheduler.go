@@ -5,8 +5,11 @@ package scheduler
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,6 +46,56 @@ func (c Candidate) UniqueKey() string {
 	return c.BackendFamily + ":" + c.ChannelID + ":" + c.KeyID
 }
 
+// CredentialFingerprint returns a non-reversible digest of the candidate's
+// credential and routing configuration so verification state resets automatically
+// if a key or credential file is rotated.
+func (c Candidate) CredentialFingerprint() string {
+	h := sha256.New()
+	switch c.BackendFamily {
+	case "aistudio":
+		var baseURL, proxyURL, apiKey string
+		if c.AIStudioChannel != nil {
+			baseURL = strings.TrimRight(strings.TrimSpace(c.AIStudioChannel.BaseURL), "/")
+			if baseURL == "" {
+				baseURL = "https://generativelanguage.googleapis.com"
+			}
+			proxyURL = strings.TrimSpace(c.AIStudioChannel.ProxyURL)
+		}
+		if c.AIStudioKey != nil {
+			apiKey = strings.TrimSpace(c.AIStudioKey.APIKey)
+		}
+		_, _ = h.Write([]byte("aistudio|" + baseURL + "|" + proxyURL + "|" + apiKey))
+	case "vertex":
+		var authType, projectID, loc, credsFile, credsJSON, expressKey, proxyURL string
+		if c.VertexChannel != nil {
+			authType = strings.ToLower(strings.TrimSpace(c.VertexChannel.AuthType))
+			if authType == "" {
+				switch {
+				case c.VertexChannel.ExpressAPIKey != "":
+					authType = "express"
+				case c.VertexChannel.CredentialsJSON != "" || c.VertexChannel.CredentialsFile != "":
+					authType = "service_account"
+				default:
+					authType = "adc"
+				}
+			}
+			projectID = strings.TrimSpace(c.VertexChannel.ProjectID)
+			loc = strings.TrimSpace(c.VertexChannel.DefaultLocation)
+			if loc == "" {
+				loc = "global"
+			}
+			credsFile = strings.TrimSpace(c.VertexChannel.CredentialsFile)
+			credsJSON = strings.TrimSpace(c.VertexChannel.CredentialsJSON)
+			expressKey = strings.TrimSpace(c.VertexChannel.ExpressAPIKey)
+			proxyURL = strings.TrimSpace(c.VertexChannel.ProxyURL)
+		}
+		_, _ = h.Write([]byte("vertex|" + authType + "|" + projectID + "|" + loc + "|" + credsFile + "|" + credsJSON + "|" + expressKey + "|" + proxyURL))
+	default:
+		_, _ = h.Write([]byte(c.UniqueKey()))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // SelectConstraints enforces stateful project affinity and thoughtSignature family locks.
 type SelectConstraints struct {
 	UpstreamModel        string
@@ -54,13 +107,13 @@ type SelectConstraints struct {
 	Exclude              map[string]bool
 }
 
-// KeyHealthStatus reports passive health telemetry for the Admin Console.
+// KeyHealthStatus reports passive and live-probe health telemetry for the Admin Console.
 type KeyHealthStatus struct {
 	UniqueKey     string     `json:"unique_key"`
 	BackendFamily string     `json:"backend_family"`
 	ChannelID     string     `json:"channel_id"`
 	KeyID         string     `json:"key_id"`
-	State         string     `json:"state"` // healthy | rpm_cooldown | rpd_sleep | dead
+	State         string     `json:"state"` // healthy | unverified | invalid | rpm_cooldown | rpd_sleep | dead
 	Reason        string     `json:"reason,omitempty"`
 	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 	ErrorStreak   int        `json:"error_streak"`
@@ -71,6 +124,7 @@ type healthRecord struct {
 	reason        string
 	cooldownUntil time.Time
 	errorStreak   int
+	fingerprint   string
 }
 
 // Scheduler manages passive health state and priority-tiered selection across upstreams.
@@ -95,12 +149,12 @@ func New() *Scheduler {
 	}
 }
 
-// ResetDeadKeys clears dead-key markers after a config.yaml reload (admin may have fixed keys).
+// ResetDeadKeys clears dead and invalid key markers after a config.yaml reload (admin may have fixed keys).
 func (s *Scheduler) ResetDeadKeys() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, h := range s.health {
-		if h.state == "dead" {
+		if h.state == "dead" || h.state == "invalid" {
 			delete(s.health, k)
 		}
 	}
@@ -264,15 +318,57 @@ func (s *Scheduler) isHealthy(uniqueKey string, now time.Time) bool {
 		s.mu.RUnlock()
 		return true
 	}
-	healthy := now.After(h.cooldownUntil)
+	if h.state == "healthy" || h.state == "unverified" {
+		s.mu.RUnlock()
+		return true
+	}
+	healthy := !h.cooldownUntil.IsZero() && now.After(h.cooldownUntil)
 	s.mu.RUnlock()
 	return healthy
 }
 
-// ReportSuccess clears any error streak for the candidate.
+// ReportSuccess marks the candidate as verified healthy and clears any error streak.
 func (s *Scheduler) ReportSuccess(cand Candidate) {
+	uKey := cand.UniqueKey()
+	fp := cand.CredentialFingerprint()
 	s.mu.Lock()
-	delete(s.health, cand.UniqueKey())
+	s.health[uKey] = &healthRecord{
+		state:       "healthy",
+		fingerprint: fp,
+	}
+	s.mu.Unlock()
+}
+
+// ReportProbeSuccess records a passing live credential probe for the candidate.
+func (s *Scheduler) ReportProbeSuccess(cand Candidate, detail string) {
+	uKey := cand.UniqueKey()
+	fp := cand.CredentialFingerprint()
+	s.mu.Lock()
+	s.health[uKey] = &healthRecord{
+		state:       "healthy",
+		reason:      strings.TrimSpace(detail),
+		fingerprint: fp,
+	}
+	s.mu.Unlock()
+}
+
+// ReportProbeFailure records a failed live credential probe, marking the candidate invalid.
+func (s *Scheduler) ReportProbeFailure(cand Candidate, reason string) {
+	now := s.nowFunc()
+	uKey := cand.UniqueKey()
+	fp := cand.CredentialFingerprint()
+	s.mu.Lock()
+	prevStreak := 0
+	if prev, ok := s.health[uKey]; ok {
+		prevStreak = prev.errorStreak
+	}
+	s.health[uKey] = &healthRecord{
+		state:         "invalid",
+		reason:        strings.TrimSpace(reason),
+		cooldownUntil: now.Add(10 * time.Minute),
+		errorStreak:   prevStreak + 1,
+		fingerprint:   fp,
+	}
 	s.mu.Unlock()
 }
 
@@ -281,6 +377,7 @@ func (s *Scheduler) ReportSuccess(cand Candidate) {
 func (s *Scheduler) ReportFailure(cand Candidate, statusCode int, headers http.Header, body []byte) {
 	now := s.nowFunc()
 	uKey := cand.UniqueKey()
+	fp := cand.CredentialFingerprint()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -291,6 +388,7 @@ func (s *Scheduler) ReportFailure(cand Candidate, statusCode int, headers http.H
 		s.health[uKey] = h
 	}
 	h.errorStreak++
+	h.fingerprint = fp
 
 	// 1. Credential / permission failures -> isolate key.
 	if statusCode == http.StatusUnauthorized ||
@@ -384,7 +482,34 @@ func HasThoughtSignature(raw []byte) bool {
 		bytes.Contains(raw, []byte(`"thought_signature"`))
 }
 
+func staticInvalidReason(c Candidate) string {
+	switch c.BackendFamily {
+	case "aistudio":
+		if c.AIStudioKey != nil && config.IsPlaceholderSecret(c.AIStudioKey.APIKey) {
+			return "placeholder API key"
+		}
+	case "vertex":
+		if c.VertexChannel != nil {
+			authType := strings.ToLower(strings.TrimSpace(c.VertexChannel.AuthType))
+			if authType == "express" && config.IsPlaceholderSecret(c.VertexChannel.ExpressAPIKey) {
+				return "placeholder express API key"
+			}
+			if authType == "service_account" &&
+				strings.TrimSpace(c.VertexChannel.CredentialsJSON) == "" &&
+				strings.TrimSpace(c.VertexChannel.CredentialsFile) != "" {
+				info, err := os.Stat(c.VertexChannel.CredentialsFile)
+				if err != nil || info.IsDir() {
+					return "credentials_file not found on disk"
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // HealthSnapshot returns the live status of every configured credential for the WebUI.
+// Enabled credentials start as "unverified" until a probe or live request succeeds,
+// and placeholder or broken credentials are reported as "invalid".
 func (s *Scheduler) HealthSnapshot(cfg *config.Config) []KeyHealthStatus {
 	now := s.nowFunc()
 	all := s.buildCandidates(cfg, SelectConstraints{})
@@ -395,19 +520,43 @@ func (s *Scheduler) HealthSnapshot(cfg *config.Config) []KeyHealthStatus {
 	out := make([]KeyHealthStatus, 0, len(all))
 	for _, c := range all {
 		uKey := c.UniqueKey()
+		fp := c.CredentialFingerprint()
 		st := KeyHealthStatus{
 			UniqueKey:     uKey,
 			BackendFamily: c.BackendFamily,
 			ChannelID:     c.ChannelID,
 			KeyID:         c.KeyID,
-			State:         "healthy",
+			State:         "unverified",
+			Reason:        "Not yet tested",
 		}
-		if h, ok := s.health[uKey]; ok && now.Before(h.cooldownUntil) {
-			st.State = h.state
-			st.Reason = h.reason
-			cu := h.cooldownUntil
-			st.CooldownUntil = &cu
-			st.ErrorStreak = h.errorStreak
+		if reason := staticInvalidReason(c); reason != "" {
+			st.State = "invalid"
+			st.Reason = reason
+			out = append(out, st)
+			continue
+		}
+		if h, ok := s.health[uKey]; ok && (h.fingerprint == "" || h.fingerprint == fp) {
+			switch h.state {
+			case "healthy":
+				st.State = "healthy"
+				st.Reason = h.reason
+			case "invalid":
+				st.State = "invalid"
+				st.Reason = h.reason
+				st.ErrorStreak = h.errorStreak
+				if !h.cooldownUntil.IsZero() && now.Before(h.cooldownUntil) {
+					cu := h.cooldownUntil
+					st.CooldownUntil = &cu
+				}
+			default:
+				if now.Before(h.cooldownUntil) {
+					st.State = h.state
+					st.Reason = h.reason
+					cu := h.cooldownUntil
+					st.CooldownUntil = &cu
+					st.ErrorStreak = h.errorStreak
+				}
+			}
 		}
 		out = append(out, st)
 	}
