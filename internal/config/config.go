@@ -578,8 +578,9 @@ func (m *Manager) OnReload(fn func(*Config)) {
 	m.listeners = append(m.listeners, fn)
 }
 
-// Update clones the active config, runs mutator, validates, atomically writes
-// config.yaml to disk, swaps the live pointer, and notifies listeners.
+// Update clones the active config, runs mutator, preserves on-disk placeholders/comments,
+// expands and validates the merged config, atomically writes config.yaml to disk,
+// swaps the live pointer, and notifies listeners.
 func (m *Manager) Update(mutator func(*Config) error) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
@@ -592,11 +593,12 @@ func (m *Manager) Update(mutator func(*Config) error) error {
 		return err
 	}
 	next.ApplyDefaults()
-	if err := next.Validate(); err != nil {
-		return err
-	}
 	existingRaw, _ := os.ReadFile(m.path)
 	mergedRaw, err := mergePreservingYAMLNode(existingRaw, next)
+	if err != nil {
+		return err
+	}
+	runtimeCfg, err := ParseYAML(mergedRaw)
 	if err != nil {
 		return err
 	}
@@ -604,8 +606,8 @@ func (m *Manager) Update(mutator func(*Config) error) error {
 		return err
 	}
 	m.lastFileHash = sha256Hex(mergedRaw)
-	m.current.Store(next)
-	m.notify(next)
+	m.current.Store(runtimeCfg)
+	m.notify(runtimeCfg)
 	return nil
 }
 
