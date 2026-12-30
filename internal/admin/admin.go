@@ -416,12 +416,12 @@ func (h *Handler) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 		}
 		client, err := h.proxyPool.ClientFor(ch.ProxyURL)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": proxy.SanitizeError(err)})
 			return
 		}
 		models, err := catalog.FetchAIStudioModels(r.Context(), client, ch.BaseURL, apiKey)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": proxy.SanitizeError(err)})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})

@@ -3,9 +3,11 @@ package admin
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gemmux/gemmux/internal/catalog"
@@ -69,5 +71,102 @@ func TestAdminAuthAndModelUpsert(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected custom-carbon in persisted config models")
+	}
+}
+
+func TestAdminFetchModelsSanitizesProxyAndTransportErrors(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	cfgMgr, err := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Upstreams.AIStudio = []config.AIStudioChannel{
+			{
+				ID:       "ais-bad-proxy",
+				Name:     "Malformed Proxy",
+				Enabled:  true,
+				BaseURL:  "http://generativelanguage.googleapis.com",
+				ProxyURL: "http://alice:supersecret@bad host:8080",
+				Keys: []config.AIStudioKey{
+					{ID: "k1", APIKey: "aistudio-key-1", Enabled: true},
+				},
+			},
+			{
+				ID:       "ais-dead-proxy",
+				Name:     "Unreachable Proxy",
+				Enabled:  true,
+				BaseURL:  "http://generativelanguage.googleapis.com",
+				ProxyURL: "http://bob:hunter2@" + closedAddr,
+				Keys: []config.AIStudioKey{
+					{ID: "k2", APIKey: "aistudio-key-2", Enabled: true},
+				},
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+
+	// 1. Malformed proxy_url -> HTTP 400 with credentials redacted.
+	req400 := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models",
+		bytes.NewReader([]byte(`{"channel_id":"ais-bad-proxy"}`)))
+	req400.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	rec400 := httptest.NewRecorder()
+	h.ServeHTTP(rec400, req400)
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", rec400.Code, rec400.Body.String())
+	}
+	var errResp struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec400.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 400 response: %v", err)
+	}
+	if errResp.Error == "" {
+		t.Fatalf("expected non-empty error message")
+	}
+	for _, forbidden := range []string{"alice", "supersecret", "bad host"} {
+		if strings.Contains(errResp.Error, forbidden) {
+			t.Fatalf("admin 400 response leaked %q: %q", forbidden, errResp.Error)
+		}
+	}
+
+	// 2. Unreachable proxy -> HTTP 502 with credentials and query params redacted, diagnostics preserved.
+	req502 := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models",
+		bytes.NewReader([]byte(`{"channel_id":"ais-dead-proxy"}`)))
+	req502.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	rec502 := httptest.NewRecorder()
+	h.ServeHTTP(rec502, req502)
+	if rec502.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rec502.Code, rec502.Body.String())
+	}
+	errResp.Error = ""
+	if err := json.Unmarshal(rec502.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 502 response: %v", err)
+	}
+	for _, forbidden := range []string{"bob", "hunter2", "pageSize=200"} {
+		if strings.Contains(errResp.Error, forbidden) {
+			t.Fatalf("admin 502 response leaked %q: %q", forbidden, errResp.Error)
+		}
+	}
+	if !strings.Contains(errResp.Error, closedAddr) {
+		t.Fatalf("expected non-sensitive proxy address diagnostic preserved, got %q", errResp.Error)
 	}
 }
