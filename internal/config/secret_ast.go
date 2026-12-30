@@ -163,14 +163,7 @@ func mergeNode(dst, src *yaml.Node) {
 	}
 
 	if dst.Kind == yaml.SequenceNode && src.Kind == yaml.SequenceNode {
-		// Preserve per-element comments & placeholders when sequence length aligns by index or id/key.
-		if len(dst.Content) == len(src.Content) {
-			for i := range dst.Content {
-				mergeNode(dst.Content[i], src.Content[i])
-			}
-			return
-		}
-		dst.Content = src.Content
+		mergeSequenceNode(dst, src)
 		return
 	}
 
@@ -189,4 +182,140 @@ func mergeNode(dst, src *yaml.Node) {
 	head, line, foot := dst.HeadComment, dst.LineComment, dst.FootComment
 	*dst = *src
 	dst.HeadComment, dst.LineComment, dst.FootComment = head, line, foot
+}
+
+var secretIdentityFields = []string{
+	"url",
+	"key",
+	"api_key",
+	"express_api_key",
+	"credentials_file",
+	"credentials_json",
+}
+
+// mergeSequenceNode builds a merged sequence in src order while matching each src
+// item to at most one unused dst item so comments and secret placeholders survive
+// additions, deletions, and reorders.
+func mergeSequenceNode(dst, src *yaml.Node) {
+	matchedDst := make([]int, len(src.Content))
+	for i := range matchedDst {
+		matchedDst[i] = -1
+	}
+	usedDst := make([]bool, len(dst.Content))
+
+	// Pass 1: match mapping items by non-empty "id".
+	for i, srcItem := range src.Content {
+		if srcItem.Kind != yaml.MappingNode {
+			continue
+		}
+		srcID := strings.TrimSpace(mappingScalarValue(srcItem, "id"))
+		if srcID == "" {
+			continue
+		}
+		for j, dstItem := range dst.Content {
+			if usedDst[j] || dstItem.Kind != yaml.MappingNode {
+				continue
+			}
+			if strings.TrimSpace(mappingScalarValue(dstItem, "id")) == srcID {
+				matchedDst[i] = j
+				usedDst[j] = true
+				break
+			}
+		}
+	}
+
+	// Pass 2: match remaining mapping items by non-empty "name".
+	for i, srcItem := range src.Content {
+		if matchedDst[i] >= 0 || srcItem.Kind != yaml.MappingNode {
+			continue
+		}
+		srcName := strings.TrimSpace(mappingScalarValue(srcItem, "name"))
+		if srcName == "" {
+			continue
+		}
+		for j, dstItem := range dst.Content {
+			if usedDst[j] || dstItem.Kind != yaml.MappingNode {
+				continue
+			}
+			if strings.TrimSpace(mappingScalarValue(dstItem, "name")) == srcName {
+				matchedDst[i] = j
+				usedDst[j] = true
+				break
+			}
+		}
+	}
+
+	// Pass 3: match remaining keyless mapping items (e.g. webhooks, unnamed keys)
+	// by comparing secret fields via ResolveSecretValue.
+	for i, srcItem := range src.Content {
+		if matchedDst[i] >= 0 || srcItem.Kind != yaml.MappingNode {
+			continue
+		}
+		for j, dstItem := range dst.Content {
+			if usedDst[j] || dstItem.Kind != yaml.MappingNode {
+				continue
+			}
+			if matchesSecretField(dstItem, srcItem) {
+				matchedDst[i] = j
+				usedDst[j] = true
+				break
+			}
+		}
+	}
+
+	// Pass 4: match scalar sequence items by literal or resolved secret value.
+	for i, srcItem := range src.Content {
+		if matchedDst[i] >= 0 || srcItem.Kind != yaml.ScalarNode {
+			continue
+		}
+		for j, dstItem := range dst.Content {
+			if usedDst[j] || dstItem.Kind != yaml.ScalarNode {
+				continue
+			}
+			if dstItem.Value == srcItem.Value ||
+				(isSecretRef(dstItem.Value) && ResolveSecretValue(dstItem.Value) == srcItem.Value) {
+				matchedDst[i] = j
+				usedDst[j] = true
+				break
+			}
+		}
+	}
+
+	merged := make([]*yaml.Node, 0, len(src.Content))
+	for i, srcItem := range src.Content {
+		if j := matchedDst[i]; j >= 0 {
+			dstItem := dst.Content[j]
+			mergeNode(dstItem, srcItem)
+			merged = append(merged, dstItem)
+		} else {
+			merged = append(merged, srcItem)
+		}
+	}
+	dst.Content = merged
+}
+
+func mappingScalarValue(n *yaml.Node, key string) string {
+	if n == nil || n.Kind != yaml.MappingNode {
+		return ""
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key && n.Content[i+1].Kind == yaml.ScalarNode {
+			return n.Content[i+1].Value
+		}
+	}
+	return ""
+}
+
+func matchesSecretField(dstItem, srcItem *yaml.Node) bool {
+	for _, field := range secretIdentityFields {
+		dstVal := mappingScalarValue(dstItem, field)
+		srcVal := mappingScalarValue(srcItem, field)
+		if strings.TrimSpace(dstVal) == "" || strings.TrimSpace(srcVal) == "" {
+			continue
+		}
+		if dstVal == srcVal || ResolveSecretValue(dstVal) == srcVal {
+			return true
+		}
+	}
+	return false
 }
