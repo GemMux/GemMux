@@ -6,6 +6,10 @@ PLAN.md
 go.work
 go.work.sum
 
+# Google Stitch CLI local cache, captures, and personal bindings
+.stitch/
+.stitch.json
+
 # Runtime data & local configs
 config.yaml
 *.db
