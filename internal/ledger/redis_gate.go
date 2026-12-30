@@ -6,6 +6,7 @@ package ledger
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -62,7 +63,7 @@ return 0
 // actual settled cost to daily, monthly, and total counters.
 //
 // KEYS: [1]=dailySpent, [2]=monthlySpent, [3]=totalSpent, [4]=inflightDeposit, [5]=inflightConc
-// ARGV: [1]=releaseDeposit, [2]=actualCost, [3]=releaseSlot (0|1), [4]=dailyTTL, [5]=monthlyTTL
+// ARGV: [1]=releaseDeposit, [2]=actualCost, [3]=releaseSlot (0|1), [4]=dailyTTL, [5]=monthlyTTL, [6]=leaseTTLSec
 // Returns: {daily, monthly, total}
 var settleLua = redis.NewScript(`
 local relDep   = tonumber(ARGV[1])
@@ -70,18 +71,30 @@ local cost     = tonumber(ARGV[2])
 local relSlot  = tonumber(ARGV[3])
 local dailyTTL = tonumber(ARGV[4])
 local monthTTL = tonumber(ARGV[5])
+local leaseTTL = tonumber(ARGV[6])
+
+local function updateInflight(key, nxt)
+  if nxt <= 0 then
+    redis.call("DEL", key)
+    return
+  end
+  local ttl = tonumber(redis.call("TTL", key))
+  if ttl and ttl >= 0 then
+    redis.call("SET", key, nxt, "KEEPTTL")
+  elseif leaseTTL and leaseTTL > 0 then
+    redis.call("SET", key, nxt, "EX", leaseTTL)
+  else
+    redis.call("SET", key, nxt)
+  end
+end
 
 if relDep > 0 then
   local cur = tonumber(redis.call("GET", KEYS[4]) or "0")
-  local nxt = cur - relDep
-  if nxt < 0 then nxt = 0 end
-  redis.call("SET", KEYS[4], nxt)
+  updateInflight(KEYS[4], cur - relDep)
 end
 if relSlot == 1 then
   local cur = tonumber(redis.call("GET", KEYS[5]) or "0")
-  local nxt = cur - 1
-  if nxt < 0 then nxt = 0 end
-  redis.call("SET", KEYS[5], nxt)
+  updateInflight(KEYS[5], cur - 1)
 end
 
 local daily   = tonumber(redis.call("GET", KEYS[1]) or "0")
@@ -213,6 +226,7 @@ func (g *RedisGate) ReleaseAndSettle(
 		slotFlag,
 		int((48 * time.Hour).Seconds()),
 		int((40 * 24 * time.Hour).Seconds()),
+		g.leaseTTL,
 	).Slice()
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("redis settle script: %w", err)
@@ -223,6 +237,132 @@ func (g *RedisGate) ReleaseAndSettle(
 		total = toInt64(raw[2])
 	}
 	return daily, monthly, total, nil
+}
+
+// SnapshotStats discovers active Redis scopes under g.prefix, merges them with localScopeKeys,
+// and batch-reads all six spend and inflight counters per scope via MGET.
+func (g *RedisGate) SnapshotStats(ctx context.Context, now time.Time, localScopeKeys []string) ([]ScopeStats, error) {
+	if g == nil || g.client == nil {
+		return nil, nil
+	}
+
+	scopeSet := make(map[string]struct{}, len(localScopeKeys))
+	for _, k := range localScopeKeys {
+		if k != "" {
+			scopeSet[k] = struct{}{}
+		}
+	}
+
+	var cursor uint64
+	pattern := g.prefix + "*"
+	for {
+		keys, nextCursor, err := g.client.Scan(ctx, cursor, pattern, 256).Result()
+		if err != nil {
+			return nil, fmt.Errorf("redis scan scopes: %w", err)
+		}
+		for _, k := range keys {
+			if sKey, ok := g.parseScopeKey(k); ok {
+				scopeSet[sKey] = struct{}{}
+			}
+		}
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
+	}
+
+	if len(scopeSet) == 0 {
+		return []ScopeStats{}, nil
+	}
+
+	scopeKeys := make([]string, 0, len(scopeSet))
+	for k := range scopeSet {
+		scopeKeys = append(scopeKeys, k)
+	}
+	sort.Strings(scopeKeys)
+
+	dayKey := now.UTC().Format("2006-01-02")
+	monthKey := now.UTC().Format("2006-01")
+
+	const batchScopes = 100
+	out := make([]ScopeStats, 0, len(scopeKeys))
+	for start := 0; start < len(scopeKeys); start += batchScopes {
+		end := start + batchScopes
+		if end > len(scopeKeys) {
+			end = len(scopeKeys)
+		}
+		batch := scopeKeys[start:end]
+		mgetKeys := make([]string, 0, len(batch)*6)
+		for _, sKey := range batch {
+			mgetKeys = append(mgetKeys,
+				g.prefix+"spent:daily:"+sKey+":"+dayKey,
+				g.prefix+"spent:monthly:"+sKey+":"+monthKey,
+				g.prefix+"spent:total:"+sKey,
+				g.prefix+"inflight:deposit:"+sKey,
+				g.prefix+"inflight:conc:"+sKey,
+				g.prefix+"inflight:bg_conc:"+sKey,
+			)
+		}
+		vals, err := g.client.MGet(ctx, mgetKeys...).Result()
+		if err != nil {
+			return nil, fmt.Errorf("redis mget scope stats: %w", err)
+		}
+		if len(vals) != len(mgetKeys) {
+			return nil, fmt.Errorf("redis mget scope stats: expected %d values, got %d", len(mgetKeys), len(vals))
+		}
+		for i, sKey := range batch {
+			base := i * 6
+			sType, sID := splitScopeKey(sKey)
+			out = append(out, ScopeStats{
+				ScopeType:             sType,
+				ScopeID:               sID,
+				DailySpentUSD:         catalog.MicroToUSD(toInt64(vals[base+0])),
+				MonthlySpentUSD:       catalog.MicroToUSD(toInt64(vals[base+1])),
+				TotalSpentUSD:         catalog.MicroToUSD(toInt64(vals[base+2])),
+				InflightDepositUSD:    catalog.MicroToUSD(toInt64(vals[base+3])),
+				InflightConcurrency:   toInt64(vals[base+4]),
+				InflightBGConcurrency: toInt64(vals[base+5]),
+			})
+		}
+	}
+	return out, nil
+}
+
+func (g *RedisGate) parseScopeKey(fullKey string) (string, bool) {
+	if !strings.HasPrefix(fullKey, g.prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(fullKey, g.prefix)
+	switch {
+	case strings.HasPrefix(rest, "spent:daily:"):
+		rest = strings.TrimPrefix(rest, "spent:daily:")
+		idx := strings.LastIndexByte(rest, ':')
+		if idx <= 0 {
+			return "", false
+		}
+		return rest[:idx], true
+	case strings.HasPrefix(rest, "spent:monthly:"):
+		rest = strings.TrimPrefix(rest, "spent:monthly:")
+		idx := strings.LastIndexByte(rest, ':')
+		if idx <= 0 {
+			return "", false
+		}
+		return rest[:idx], true
+	case strings.HasPrefix(rest, "spent:total:"):
+		sKey := strings.TrimPrefix(rest, "spent:total:")
+		return sKey, sKey != ""
+	case strings.HasPrefix(rest, "inflight:deposit:"):
+		sKey := strings.TrimPrefix(rest, "inflight:deposit:")
+		return sKey, sKey != ""
+	case strings.HasPrefix(rest, "inflight:conc:"):
+		sKey := strings.TrimPrefix(rest, "inflight:conc:")
+		return sKey, sKey != ""
+	case strings.HasPrefix(rest, "inflight:bg_conc:"):
+		sKey := strings.TrimPrefix(rest, "inflight:bg_conc:")
+		return sKey, sKey != ""
+	default:
+		return "", false
+	}
 }
 
 func toInt64(v any) int64 {
