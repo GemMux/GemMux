@@ -118,7 +118,7 @@ interface KeyHealth {
   backend_family: string
   channel_id: string
   key_id: string
-  state: 'healthy' | 'rpm_cooldown' | 'rpd_sleep' | 'dead'
+  state: 'healthy' | 'unverified' | 'invalid' | 'rpm_cooldown' | 'rpd_sleep' | 'dead'
   reason?: string
   cooldown_until?: string
   error_streak: number
@@ -187,33 +187,145 @@ interface UsageLog {
   created_at: string
 }
 
+interface ChannelBudgetConfig {
+  daily_usd?: number
+  monthly_usd?: number
+  total_usd?: number
+  max_concurrency?: number
+  max_bg_concurrency?: number
+  webhooks?: unknown[]
+}
+
+interface AIStudioKeyConfig {
+  id: string
+  api_key: string
+  project_id?: string
+  tier?: string
+  enabled: boolean
+}
+
+interface AIStudioChannelConfig {
+  id: string
+  name: string
+  enabled: boolean
+  priority: number
+  weight?: number
+  allow_unlisted_models?: boolean
+  base_url?: string
+  proxy_url?: string
+  keys: AIStudioKeyConfig[]
+  models?: string[]
+  budget?: ChannelBudgetConfig
+  overrides?: unknown
+}
+
+interface VertexChannelConfig {
+  id: string
+  name: string
+  enabled: boolean
+  priority: number
+  weight?: number
+  project_id: string
+  default_location?: string
+  gcs_bucket?: string
+  gcs_buckets?: Record<string, string>
+  proxy_url?: string
+  auth_type: string
+  credentials_file?: string
+  credentials_json?: string
+  express_api_key?: string
+  models?: string[]
+  budget?: ChannelBudgetConfig
+  overrides?: unknown
+}
+
+interface UpstreamProbeResult {
+  ok: boolean
+  status: 'healthy' | 'invalid'
+  backend: string
+  channel_id?: string
+  key_id?: string
+  latency_ms: number
+  model_count?: number
+  models?: Array<{ id: string; display_name: string; source: string }>
+  endpoint?: string
+  message?: string
+  error?: string
+}
+
+interface AIStudioKeyDraft {
+  id: string
+  api_key: string
+  project_id: string
+  tier: string
+  enabled: boolean
+  hasRedacted: boolean
+}
+
+interface AIStudioEditorState {
+  mode: 'create' | 'edit'
+  originalID?: string
+  baseChannel?: AIStudioChannelConfig
+  id: string
+  name: string
+  enabled: boolean
+  priority: string
+  base_url: string
+  proxy_url: string
+  keys: AIStudioKeyDraft[]
+}
+
+interface VertexEditorState {
+  mode: 'create' | 'edit'
+  originalID?: string
+  baseChannel?: VertexChannelConfig
+  id: string
+  name: string
+  enabled: boolean
+  priority: string
+  project_id: string
+  default_location: string
+  auth_type: 'service_account' | 'adc' | 'express'
+  credentials_file: string
+  credentials_json: string
+  hasRedactedJSON: boolean
+  express_api_key: string
+  hasRedactedExpress: boolean
+  proxy_url: string
+  gcs_bucket: string
+  daily_usd: string
+  monthly_usd: string
+  max_concurrency: string
+  max_bg_concurrency: string
+}
+
+interface ProbeBannerState {
+  loading: boolean
+  result?: UpstreamProbeResult
+  error?: string
+}
+
 interface GemMuxConfig {
   server: { listen: string; sqlite_path: string }
   upstreams: {
-    aistudio: Array<{
-      id: string
-      name: string
-      enabled: boolean
-      priority: number
-      base_url?: string
-      proxy_url?: string
-      keys: Array<{ id: string; api_key: string; project_id?: string; tier?: string; enabled: boolean }>
-    }>
-    vertex: Array<{
-      id: string
-      name: string
-      enabled: boolean
-      priority: number
-      project_id: string
-      default_location?: string
-      gcs_bucket?: string
-      proxy_url?: string
-      auth_type: string
-      budget?: { daily_usd?: number; monthly_usd?: number; max_concurrency?: number; max_bg_concurrency?: number }
-    }>
+    aistudio: AIStudioChannelConfig[]
+    vertex: VertexChannelConfig[]
   }
   models: ModelConfig[]
   tokens: ClientToken[]
+}
+
+function formatErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  try {
+    const parsed = JSON.parse(raw) as { error?: string }
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      return parsed.error.trim()
+    }
+  } catch {
+    // Non-JSON error text
+  }
+  return raw
 }
 
 const ADMIN_SECRET_STORAGE_KEY = 'gemmux_admin_secret'
@@ -276,6 +388,15 @@ export default function App() {
   const [fetchedModels, setFetchedModels] = useState<Array<{ id: string; display_name: string; source: string }>>([])
   const [fetchingCh, setFetchingCh] = useState<string>('')
 
+  // Inline Upstreams editors & live probe state
+  const [aisEditor, setAisEditor] = useState<AIStudioEditorState | null>(null)
+  const [aisProbe, setAisProbe] = useState<ProbeBannerState | null>(null)
+  const [vtxEditor, setVtxEditor] = useState<VertexEditorState | null>(null)
+  const [vtxProbe, setVtxProbe] = useState<ProbeBannerState | null>(null)
+  const [rowProbes, setRowProbes] = useState<Record<string, ProbeBannerState>>({})
+  const [savingUpstream, setSavingUpstream] = useState<boolean>(false)
+  const [upstreamFormError, setUpstreamFormError] = useState<string>('')
+
   // New model / token forms
   const [newModelID, setNewModelID] = useState('')
   const [newModelUpstream, setNewModelUpstream] = useState('')
@@ -301,6 +422,12 @@ export default function App() {
     setRegistryPlugins([])
     setDesktopClients([])
     setFetchedModels([])
+    setAisEditor(null)
+    setAisProbe(null)
+    setVtxEditor(null)
+    setVtxProbe(null)
+    setRowProbes({})
+    setUpstreamFormError('')
     setNewlyCreatedToken(null)
     setStatusMsg('')
   }, [])
@@ -452,11 +579,441 @@ export default function App() {
       const data = await res.json()
       setFetchedModels(data.models || [])
       setStatusMsg(`Fetched ${(data.models || []).length} models from ${channelID}`)
+      await refreshAll()
     } catch (err) {
-      setStatusMsg(`Fetch failed: ${err instanceof Error ? err.message : String(err)}`)
+      setStatusMsg(`Fetch failed: ${formatErrorMessage(err)}`)
+      await refreshAll()
     } finally {
       setFetchingCh('')
     }
+  }
+
+  const openNewAIStudioEditor = () => {
+    const nextIdx = (cfg?.upstreams.aistudio.length || 0) + 1
+    const defaultID = nextIdx === 1 ? 'aistudio-primary' : `aistudio-pool-${nextIdx}`
+    setTab('upstreams')
+    setVtxEditor(null)
+    setVtxProbe(null)
+    setUpstreamFormError('')
+    setAisProbe(null)
+    setAisEditor({
+      mode: 'create',
+      id: defaultID,
+      name: nextIdx === 1 ? 'AI Studio Primary' : `AI Studio Pool ${nextIdx}`,
+      enabled: true,
+      priority: '0',
+      base_url: 'https://generativelanguage.googleapis.com',
+      proxy_url: '',
+      keys: [
+        {
+          id: `${defaultID}-k1`,
+          api_key: '',
+          project_id: '',
+          tier: 'free',
+          enabled: true,
+          hasRedacted: false,
+        },
+      ],
+    })
+  }
+
+  const openEditAIStudioEditor = (ch: AIStudioChannelConfig) => {
+    setVtxEditor(null)
+    setVtxProbe(null)
+    setUpstreamFormError('')
+    setAisProbe(null)
+    setAisEditor({
+      mode: 'edit',
+      originalID: ch.id,
+      baseChannel: ch,
+      id: ch.id,
+      name: ch.name || ch.id,
+      enabled: ch.enabled,
+      priority: String(ch.priority ?? 0),
+      base_url: ch.base_url || 'https://generativelanguage.googleapis.com',
+      proxy_url: ch.proxy_url || '',
+      keys:
+        ch.keys.length > 0
+          ? ch.keys.map((k, idx) => ({
+              id: k.id || `${ch.id}-k${idx + 1}`,
+              api_key: isRedactedSecret(k.api_key) ? '' : k.api_key,
+              project_id: k.project_id || '',
+              tier: k.tier || (ch.priority === 0 ? 'free' : 'paid'),
+              enabled: k.enabled,
+              hasRedacted: k.api_key === REDACTED_SENTINEL,
+            }))
+          : [
+              {
+                id: `${ch.id}-k1`,
+                api_key: '',
+                project_id: '',
+                tier: ch.priority === 0 ? 'free' : 'paid',
+                enabled: true,
+                hasRedacted: false,
+              },
+            ],
+    })
+  }
+
+  const buildAIStudioPayload = (ed: AIStudioEditorState): AIStudioChannelConfig => {
+    const channelID = ed.id.trim()
+    const priorityNum = Number.parseInt(ed.priority, 10)
+    const keys: AIStudioKeyConfig[] = ed.keys.map((k, idx) => {
+      const trimmedKey = k.api_key.trim()
+      return {
+        id: k.id.trim() || `${channelID}-k${idx + 1}`,
+        api_key: trimmedKey !== '' ? trimmedKey : k.hasRedacted ? REDACTED_SENTINEL : '',
+        ...(k.project_id.trim() ? { project_id: k.project_id.trim() } : {}),
+        tier: k.tier || (priorityNum === 0 ? 'free' : 'paid'),
+        enabled: k.enabled,
+      }
+    })
+    return {
+      ...(ed.baseChannel || {}),
+      id: channelID,
+      name: ed.name.trim() || channelID,
+      enabled: ed.enabled,
+      priority: Number.isNaN(priorityNum) ? 0 : priorityNum,
+      base_url: ed.base_url.trim() || 'https://generativelanguage.googleapis.com',
+      proxy_url: ed.proxy_url.trim(),
+      keys,
+    }
+  }
+
+  const testAIStudioDraft = async () => {
+    if (!aisEditor) return
+    setUpstreamFormError('')
+    setAisProbe({ loading: true })
+    try {
+      const payload = buildAIStudioPayload(aisEditor)
+      const res = await apiFetch('/api/admin/v1/upstreams/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          backend: 'aistudio',
+          channel_id: aisEditor.originalID || payload.id,
+          aistudio: payload,
+        }),
+      })
+      const result: UpstreamProbeResult = await res.json()
+      setAisProbe({ loading: false, result })
+      if (result.ok && result.models && result.models.length > 0) {
+        setFetchedModels(result.models)
+      }
+    } catch (err) {
+      setAisProbe({ loading: false, error: formatErrorMessage(err) })
+    }
+  }
+
+  const saveAIStudioEditor = async () => {
+    if (!aisEditor || !cfg) return
+    const payload = buildAIStudioPayload(aisEditor)
+    if (!payload.id) {
+      setUpstreamFormError('Channel ID is required.')
+      return
+    }
+    if (payload.keys.length === 0 || payload.keys.every((k) => !k.api_key)) {
+      setUpstreamFormError('At least one API key is required.')
+      return
+    }
+    setSavingUpstream(true)
+    setUpstreamFormError('')
+    try {
+      const nextList =
+        aisEditor.mode === 'edit'
+          ? cfg.upstreams.aistudio.map((ch) => (ch.id === aisEditor.originalID ? payload : ch))
+          : [...cfg.upstreams.aistudio, payload]
+      await apiFetch('/api/admin/v1/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upstreams: { aistudio: nextList } }),
+      })
+      setAisEditor(null)
+      setAisProbe(null)
+      setStatusMsg(`Saved AI Studio channel ${payload.id}`)
+      await refreshAll()
+    } catch (err) {
+      setUpstreamFormError(formatErrorMessage(err))
+    } finally {
+      setSavingUpstream(false)
+    }
+  }
+
+  const openNewVertexEditor = () => {
+    const nextIdx = (cfg?.upstreams.vertex.length || 0) + 1
+    const defaultID = nextIdx === 1 ? 'vertex-prod' : `vertex-pool-${nextIdx}`
+    setTab('upstreams')
+    setAisEditor(null)
+    setAisProbe(null)
+    setUpstreamFormError('')
+    setVtxProbe(null)
+    setVtxEditor({
+      mode: 'create',
+      id: defaultID,
+      name: nextIdx === 1 ? 'Vertex Prod' : `Vertex Channel ${nextIdx}`,
+      enabled: true,
+      priority: '2',
+      project_id: '',
+      default_location: 'us-central1',
+      auth_type: 'service_account',
+      credentials_file: '',
+      credentials_json: '',
+      hasRedactedJSON: false,
+      express_api_key: '',
+      hasRedactedExpress: false,
+      proxy_url: '',
+      gcs_bucket: '',
+      daily_usd: '',
+      monthly_usd: '',
+      max_concurrency: '',
+      max_bg_concurrency: '',
+    })
+  }
+
+  const openEditVertexEditor = (ch: VertexChannelConfig) => {
+    setAisEditor(null)
+    setAisProbe(null)
+    setUpstreamFormError('')
+    setVtxProbe(null)
+    const normAuth =
+      ch.auth_type === 'adc' || ch.auth_type === 'express' ? ch.auth_type : 'service_account'
+    setVtxEditor({
+      mode: 'edit',
+      originalID: ch.id,
+      baseChannel: ch,
+      id: ch.id,
+      name: ch.name || ch.id,
+      enabled: ch.enabled,
+      priority: String(ch.priority ?? 2),
+      project_id: ch.project_id || '',
+      default_location: ch.default_location || 'global',
+      auth_type: normAuth,
+      credentials_file: ch.credentials_file || '',
+      credentials_json: isRedactedSecret(ch.credentials_json) ? '' : ch.credentials_json || '',
+      hasRedactedJSON: ch.credentials_json === REDACTED_SENTINEL,
+      express_api_key: isRedactedSecret(ch.express_api_key) ? '' : ch.express_api_key || '',
+      hasRedactedExpress: ch.express_api_key === REDACTED_SENTINEL,
+      proxy_url: ch.proxy_url || '',
+      gcs_bucket: ch.gcs_bucket || '',
+      daily_usd: ch.budget?.daily_usd ? String(ch.budget.daily_usd) : '',
+      monthly_usd: ch.budget?.monthly_usd ? String(ch.budget.monthly_usd) : '',
+      max_concurrency: ch.budget?.max_concurrency ? String(ch.budget.max_concurrency) : '',
+      max_bg_concurrency: ch.budget?.max_bg_concurrency ? String(ch.budget.max_bg_concurrency) : '',
+    })
+  }
+
+  const buildVertexPayload = (ed: VertexEditorState): VertexChannelConfig => {
+    const channelID = ed.id.trim()
+    const priorityNum = Number.parseInt(ed.priority, 10)
+    const parseOptFloat = (s: string) => {
+      const n = Number.parseFloat(s)
+      return Number.isFinite(n) && n > 0 ? n : 0
+    }
+    const parseOptInt = (s: string) => {
+      const n = Number.parseInt(s, 10)
+      return Number.isFinite(n) && n > 0 ? n : 0
+    }
+    const nextBudget: ChannelBudgetConfig = {
+      ...(ed.baseChannel?.budget || {}),
+      daily_usd: parseOptFloat(ed.daily_usd),
+      monthly_usd: parseOptFloat(ed.monthly_usd),
+      max_concurrency: parseOptInt(ed.max_concurrency),
+      max_bg_concurrency: parseOptInt(ed.max_bg_concurrency),
+    }
+    const trimmedJSON = ed.credentials_json.trim()
+    const trimmedExpress = ed.express_api_key.trim()
+    return {
+      ...(ed.baseChannel || {}),
+      id: channelID,
+      name: ed.name.trim() || channelID,
+      enabled: ed.enabled,
+      priority: Number.isNaN(priorityNum) ? 2 : priorityNum,
+      project_id: ed.project_id.trim(),
+      default_location: ed.default_location.trim() || 'global',
+      auth_type: ed.auth_type,
+      credentials_file: ed.auth_type === 'service_account' ? ed.credentials_file.trim() : '',
+      credentials_json:
+        ed.auth_type === 'service_account'
+          ? trimmedJSON !== ''
+            ? trimmedJSON
+            : ed.hasRedactedJSON
+              ? REDACTED_SENTINEL
+              : ''
+          : '',
+      express_api_key:
+        ed.auth_type === 'express'
+          ? trimmedExpress !== ''
+            ? trimmedExpress
+            : ed.hasRedactedExpress
+              ? REDACTED_SENTINEL
+              : ''
+          : '',
+      proxy_url: ed.proxy_url.trim(),
+      gcs_bucket: ed.gcs_bucket.trim(),
+      budget: nextBudget,
+    }
+  }
+
+  const testVertexDraft = async () => {
+    if (!vtxEditor) return
+    setUpstreamFormError('')
+    setVtxProbe({ loading: true })
+    try {
+      const payload = buildVertexPayload(vtxEditor)
+      const res = await apiFetch('/api/admin/v1/upstreams/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          backend: 'vertex',
+          channel_id: vtxEditor.originalID || payload.id,
+          vertex: payload,
+        }),
+      })
+      const result: UpstreamProbeResult = await res.json()
+      setVtxProbe({ loading: false, result })
+    } catch (err) {
+      setVtxProbe({ loading: false, error: formatErrorMessage(err) })
+    }
+  }
+
+  const saveVertexEditor = async () => {
+    if (!vtxEditor || !cfg) return
+    const payload = buildVertexPayload(vtxEditor)
+    if (!payload.id) {
+      setUpstreamFormError('Channel ID is required.')
+      return
+    }
+    if (payload.auth_type !== 'express' && !payload.project_id) {
+      setUpstreamFormError('GCP Project ID is required for service_account and adc auth.')
+      return
+    }
+    setSavingUpstream(true)
+    setUpstreamFormError('')
+    try {
+      const nextList =
+        vtxEditor.mode === 'edit'
+          ? cfg.upstreams.vertex.map((ch) => (ch.id === vtxEditor.originalID ? payload : ch))
+          : [...cfg.upstreams.vertex, payload]
+      await apiFetch('/api/admin/v1/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upstreams: { vertex: nextList } }),
+      })
+      setVtxEditor(null)
+      setVtxProbe(null)
+      setStatusMsg(`Saved Vertex AI channel ${payload.id}`)
+      await refreshAll()
+    } catch (err) {
+      setUpstreamFormError(formatErrorMessage(err))
+    } finally {
+      setSavingUpstream(false)
+    }
+  }
+
+  const testSavedChannel = async (backend: 'aistudio' | 'vertex', channelID: string) => {
+    setRowProbes((prev) => ({ ...prev, [channelID]: { loading: true } }))
+    try {
+      const res = await apiFetch('/api/admin/v1/upstreams/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backend, channel_id: channelID }),
+      })
+      const result: UpstreamProbeResult = await res.json()
+      setRowProbes((prev) => ({ ...prev, [channelID]: { loading: false, result } }))
+      setStatusMsg(result.ok ? result.message || `Verified ${channelID}` : `Probe failed for ${channelID}: ${result.error || 'error'}`)
+      await refreshAll()
+    } catch (err) {
+      const msg = formatErrorMessage(err)
+      setRowProbes((prev) => ({ ...prev, [channelID]: { loading: false, error: msg } }))
+      setStatusMsg(`Probe failed: ${msg}`)
+    }
+  }
+
+  const toggleUpstreamEnabled = async (backend: 'aistudio' | 'vertex', channelID: string) => {
+    if (!cfg) return
+    setSavingUpstream(true)
+    try {
+      if (backend === 'aistudio') {
+        const nextList = cfg.upstreams.aistudio.map((ch) =>
+          ch.id === channelID ? { ...ch, enabled: !ch.enabled } : ch,
+        )
+        await apiFetch('/api/admin/v1/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upstreams: { aistudio: nextList } }),
+        })
+      } else {
+        const nextList = cfg.upstreams.vertex.map((ch) =>
+          ch.id === channelID ? { ...ch, enabled: !ch.enabled } : ch,
+        )
+        await apiFetch('/api/admin/v1/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upstreams: { vertex: nextList } }),
+        })
+      }
+      setStatusMsg(`Updated channel ${channelID}`)
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Update failed: ${formatErrorMessage(err)}`)
+    } finally {
+      setSavingUpstream(false)
+    }
+  }
+
+  const deleteUpstreamChannel = async (backend: 'aistudio' | 'vertex', channelID: string) => {
+    if (!cfg) return
+    setSavingUpstream(true)
+    try {
+      if (backend === 'aistudio') {
+        const nextList = cfg.upstreams.aistudio.filter((ch) => ch.id !== channelID)
+        await apiFetch('/api/admin/v1/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upstreams: { aistudio: nextList } }),
+        })
+        if (aisEditor?.originalID === channelID) {
+          setAisEditor(null)
+          setAisProbe(null)
+        }
+      } else {
+        const nextList = cfg.upstreams.vertex.filter((ch) => ch.id !== channelID)
+        await apiFetch('/api/admin/v1/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upstreams: { vertex: nextList } }),
+        })
+        if (vtxEditor?.originalID === channelID) {
+          setVtxEditor(null)
+          setVtxProbe(null)
+        }
+      }
+      setStatusMsg(`Deleted channel ${channelID}`)
+      await refreshAll()
+    } catch (err) {
+      setStatusMsg(`Delete failed: ${formatErrorMessage(err)}`)
+    } finally {
+      setSavingUpstream(false)
+    }
+  }
+
+  const channelVerificationBadge = (backend: 'aistudio' | 'vertex', channelID: string, enabled: boolean) => {
+    if (!enabled) {
+      return { label: 'DISABLED', color: 'text-slate-500' }
+    }
+    const entries = (dashboard?.health || []).filter(
+      (h) => h.backend_family === backend && h.channel_id === channelID,
+    )
+    if (entries.some((e) => e.state === 'healthy')) {
+      return { label: 'VERIFIED', color: 'text-teal-700' }
+    }
+    if (entries.some((e) => e.state === 'invalid' || e.state === 'dead')) {
+      return { label: 'INVALID', color: 'text-red-700' }
+    }
+    if (entries.some((e) => e.state === 'rpm_cooldown' || e.state === 'rpd_sleep')) {
+      return { label: 'COOLDOWN', color: 'text-amber-700' }
+    }
+    return { label: 'UNVERIFIED', color: 'text-slate-600' }
   }
 
   const createToken = async (e: React.FormEvent) => {
@@ -782,8 +1339,28 @@ export default function App() {
                   <tbody>
                     {dashboard.health.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-4 text-slate-500 font-mono text-xs">
-                          No upstream credentials configured yet. Edit config.yaml or open Upstreams.
+                        <td colSpan={5} className="py-5">
+                          <div className="flex flex-wrap items-center justify-between gap-4">
+                            <span className="text-slate-600 font-mono text-xs">
+                              No upstream credentials configured yet. Add an AI Studio or Vertex AI channel to begin routing.
+                            </span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={openNewAIStudioEditor}
+                                className="inline-flex items-center gap-1.5 bg-slate-900 text-white px-3 py-1.5 text-xs font-mono hover:bg-blue-700 transition-colors cursor-pointer"
+                              >
+                                <Plus className="w-3.5 h-3.5" /> Add AI Studio Channel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={openNewVertexEditor}
+                                className="inline-flex items-center gap-1.5 border border-slate-900 px-3 py-1.5 text-xs font-mono hover:bg-slate-900 hover:text-white transition-colors cursor-pointer"
+                              >
+                                <Plus className="w-3.5 h-3.5" /> Add Vertex AI Channel
+                              </button>
+                            </div>
+                          </div>
                         </td>
                       </tr>
                     ) : (
@@ -797,16 +1374,19 @@ export default function App() {
                               className={`font-mono text-xs font-semibold ${
                                 h.state === 'healthy'
                                   ? 'text-teal-700'
-                                  : h.state === 'dead'
-                                    ? 'text-red-700'
-                                    : 'text-amber-700'
+                                  : h.state === 'unverified'
+                                    ? 'text-slate-500'
+                                    : h.state === 'invalid' || h.state === 'dead'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
                               }`}
                             >
                               {h.state}
                             </span>
                           </td>
                           <td className="py-2.5 font-mono text-xs text-slate-600">
-                            {h.reason || 'Ready'} {h.cooldown_until ? `(${h.cooldown_until})` : ''}
+                            {h.reason || (h.state === 'healthy' ? 'Ready' : h.state === 'unverified' ? 'Not yet tested' : 'Needs attention')}{' '}
+                            {h.cooldown_until ? `(${h.cooldown_until})` : ''}
                           </td>
                         </tr>
                       ))
@@ -997,85 +1577,830 @@ export default function App() {
 
         {tab === 'upstreams' && cfg && (
           <div className="space-y-10">
-            <section>
-              <h2 className="text-lg font-bold mb-1">Google AI Studio Channels</h2>
-              <p className="text-sm text-slate-600 mb-4">
-                Supports custom <code className="font-mono">base_url</code> reverse proxies,{' '}
-                <code className="font-mono">SOCKS5/HTTP(S)</code> proxies, and multi-key pools with Pacific-Midnight RPD
-                sleep.
-              </p>
-              <div className="space-y-4">
-                {cfg.upstreams.aistudio.map((ch) => (
-                  <div key={ch.id} className="border-t border-slate-300 pt-4 flex flex-wrap justify-between gap-4">
-                    <div>
-                      <div className="font-semibold text-base">
-                        {ch.name || ch.id}{' '}
-                        <span className="font-mono text-xs text-blue-800 ml-2">P{ch.priority}</span>
-                        <span className="font-mono text-xs text-slate-500 ml-2">
-                          {ch.enabled ? 'ENABLED' : 'DISABLED'}
-                        </span>
-                      </div>
-                      <div className="font-mono text-xs text-slate-600 mt-1">
-                        Base URL: {ch.base_url || 'https://generativelanguage.googleapis.com'} · Proxy:{' '}
-                        {sanitizeProxyURL(ch.proxy_url) || 'direct'} · Keys: {ch.keys.length}
-                      </div>
+            {/* Section 1: Google AI Studio Channels */}
+            <section className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-bold">Google AI Studio Channels</h2>
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    Supports custom <code className="font-mono">base_url</code> reverse proxies,{' '}
+                    <code className="font-mono">SOCKS5/HTTP(S)</code> proxies, and multi-key pools with Pacific-Midnight
+                    RPD sleep.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openNewAIStudioEditor}
+                  className="inline-flex items-center gap-1.5 bg-slate-900 text-white px-4 py-2 text-xs font-mono hover:bg-blue-700 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add AI Studio Channel
+                </button>
+              </div>
+
+              {aisEditor && (
+                <div className="border-t-2 border-b-2 border-slate-900 bg-white py-6 space-y-5">
+                  <div className="flex items-center justify-between gap-4">
+                    <h3 className="text-base font-bold text-slate-900">
+                      {aisEditor.mode === 'create' ? 'New AI Studio Channel' : `Edit AI Studio Channel · ${aisEditor.originalID}`}
+                    </h3>
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-slate-500">
+                      {aisEditor.mode === 'create' ? 'INLINE EDITOR · UNSAVED' : 'INLINE EDITOR · EDITING'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Channel ID
+                      </label>
+                      <input
+                        type="text"
+                        value={aisEditor.id}
+                        disabled={aisEditor.mode === 'edit'}
+                        onChange={(e) => setAisEditor({ ...aisEditor, id: e.target.value })}
+                        placeholder="aistudio-primary"
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
+                      />
                     </div>
-                    <button
-                      onClick={() => void fetchUpstreamModels(ch.id)}
-                      disabled={fetchingCh === ch.id}
-                      className="inline-flex items-center gap-1.5 border border-slate-900 px-3 py-1.5 text-xs font-mono hover:bg-slate-900 hover:text-white cursor-pointer h-fit"
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Priority
+                      </label>
+                      <input
+                        type="number"
+                        value={aisEditor.priority}
+                        onChange={(e) => setAisEditor({ ...aisEditor, priority: e.target.value })}
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Display Name
+                      </label>
+                      <input
+                        type="text"
+                        value={aisEditor.name}
+                        onChange={(e) => setAisEditor({ ...aisEditor, name: e.target.value })}
+                        placeholder="AI Studio Primary"
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Base URL
+                      </label>
+                      <input
+                        type="text"
+                        value={aisEditor.base_url}
+                        onChange={(e) => setAisEditor({ ...aisEditor, base_url: e.target.value })}
+                        placeholder="https://generativelanguage.googleapis.com"
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+                      <div className="md:col-span-2 space-y-1">
+                        <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                          Proxy URL <span className="text-slate-400">(Optional)</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={aisEditor.proxy_url}
+                          onChange={(e) => setAisEditor({ ...aisEditor, proxy_url: e.target.value })}
+                          placeholder="http://127.0.0.1:7890"
+                          className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <label className="inline-flex items-center gap-2 font-mono text-xs text-slate-700 py-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={aisEditor.enabled}
+                          onChange={(e) => setAisEditor({ ...aisEditor, enabled: e.target.checked })}
+                          className="accent-slate-900"
+                        />
+                        Channel Enabled
+                      </label>
+                    </div>
+
+                    {/* API Key Pool */}
+                    <div className="md:col-span-2 space-y-2.5 pt-1">
+                      <div className="flex items-center justify-between">
+                        <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                          API Keys ({aisEditor.keys.length})
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAisEditor({
+                              ...aisEditor,
+                              keys: [
+                                ...aisEditor.keys,
+                                {
+                                  id: `${aisEditor.id || 'ais'}-k${aisEditor.keys.length + 1}`,
+                                  api_key: '',
+                                  project_id: '',
+                                  tier: aisEditor.priority === '0' ? 'free' : 'paid',
+                                  enabled: true,
+                                  hasRedacted: false,
+                                },
+                              ],
+                            })
+                          }
+                          className="font-mono text-xs text-blue-700 hover:underline cursor-pointer"
+                        >
+                          + Add Key to Pool
+                        </button>
+                      </div>
+                      <div className="space-y-2">
+                        {aisEditor.keys.map((k, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center border border-slate-200 p-2.5 bg-slate-50/40"
+                          >
+                            <input
+                              type="text"
+                              value={k.id}
+                              onChange={(e) => {
+                                const next = [...aisEditor.keys]
+                                next[idx] = { ...k, id: e.target.value }
+                                setAisEditor({ ...aisEditor, keys: next })
+                              }}
+                              placeholder="key-id"
+                              className="md:col-span-2 font-mono text-xs bg-white border border-slate-300 px-2.5 py-1.5 focus:border-blue-600 focus:outline-none"
+                            />
+                            <input
+                              type="password"
+                              value={k.api_key}
+                              onChange={(e) => {
+                                const next = [...aisEditor.keys]
+                                next[idx] = { ...k, api_key: e.target.value }
+                                setAisEditor({ ...aisEditor, keys: next })
+                              }}
+                              placeholder={
+                                k.hasRedacted
+                                  ? '•••••••• (unchanged — enter new key to rotate)'
+                                  : 'AIzaSy... (or ${GEMINI_API_KEY})'
+                              }
+                              className="md:col-span-5 font-mono text-xs bg-white border border-slate-300 px-2.5 py-1.5 focus:border-blue-600 focus:outline-none"
+                            />
+                            <select
+                              value={k.tier}
+                              onChange={(e) => {
+                                const next = [...aisEditor.keys]
+                                next[idx] = { ...k, tier: e.target.value }
+                                setAisEditor({ ...aisEditor, keys: next })
+                              }}
+                              className="md:col-span-2 font-mono text-xs bg-white border border-slate-300 px-2 py-1.5 focus:border-blue-600 focus:outline-none"
+                            >
+                              <option value="free">free</option>
+                              <option value="paid">paid</option>
+                            </select>
+                            <label className="md:col-span-2 inline-flex items-center gap-1.5 font-mono text-xs text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={k.enabled}
+                                onChange={(e) => {
+                                  const next = [...aisEditor.keys]
+                                  next[idx] = { ...k, enabled: e.target.checked }
+                                  setAisEditor({ ...aisEditor, keys: next })
+                                }}
+                                className="accent-slate-900"
+                              />
+                              Enabled
+                            </label>
+                            <div className="md:col-span-1 text-right">
+                              {aisEditor.keys.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAisEditor({
+                                      ...aisEditor,
+                                      keys: aisEditor.keys.filter((_, j) => j !== idx),
+                                    })
+                                  }
+                                  className="text-red-700 hover:underline font-mono text-xs cursor-pointer"
+                                  title="Remove key"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 inline" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Keys are saved atomically to <code className="font-mono">config.yaml</code> and redacted in API
+                        responses. Existing <code className="font-mono">${'{ENV_VAR}'}</code> references are preserved.
+                      </p>
+                    </div>
+                  </div>
+
+                  {upstreamFormError && (
+                    <div className="border-l-4 border-red-600 bg-red-50/60 px-4 py-2.5 font-mono text-xs text-red-700">
+                      {upstreamFormError}
+                    </div>
+                  )}
+
+                  {/* Live Probe Status Bar */}
+                  <div
+                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-l-4 px-4 py-3 ${
+                      aisProbe?.loading
+                        ? 'border-blue-600 bg-blue-50/50'
+                        : aisProbe?.result?.ok
+                          ? 'border-teal-600 bg-slate-50'
+                          : aisProbe?.error || (aisProbe?.result && !aisProbe.result.ok)
+                            ? 'border-red-600 bg-red-50/60'
+                            : 'border-slate-300 bg-slate-50'
+                    }`}
+                  >
+                    <div
+                      className={`font-mono text-xs ${
+                        aisProbe?.loading
+                          ? 'text-blue-800'
+                          : aisProbe?.result?.ok
+                            ? 'text-teal-800'
+                            : aisProbe?.error || (aisProbe?.result && !aisProbe.result.ok)
+                              ? 'text-red-700'
+                              : 'text-slate-600'
+                      }`}
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      {fetchingCh === ch.id ? 'Fetching...' : 'Fetch Live Models'}
+                      {aisProbe?.loading
+                        ? 'Probing Google AI Studio credentials...'
+                        : aisProbe?.result?.ok
+                          ? aisProbe.result.message
+                          : aisProbe?.result && !aisProbe.result.ok
+                            ? `Probe failed (${aisProbe.result.latency_ms} ms): ${aisProbe.result.error}`
+                            : aisProbe?.error
+                              ? `Probe failed: ${aisProbe.error}`
+                              : 'Run Test Connection to verify credentials and discover reachable models before saving.'}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void testAIStudioDraft()}
+                        disabled={aisProbe?.loading || savingUpstream}
+                        className="font-mono text-xs text-slate-900 bg-white border border-slate-900 px-3.5 py-1.5 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {aisProbe?.loading ? 'Testing...' : 'Test Connection'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void saveAIStudioEditor()}
+                        disabled={savingUpstream}
+                        className="font-mono text-xs bg-slate-900 text-white px-4 py-1.5 hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {savingUpstream ? 'Saving...' : 'Save Channel'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAisEditor(null)
+                          setAisProbe(null)
+                          setUpstreamFormError('')
+                        }}
+                        className="font-mono text-xs text-slate-600 px-2.5 py-1.5 hover:text-slate-900 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-3">
+                {cfg.upstreams.aistudio.length === 0 && !aisEditor ? (
+                  <div className="border border-slate-300 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
+                    <span className="font-mono text-xs text-slate-500">
+                      No Google AI Studio channels configured yet.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={openNewAIStudioEditor}
+                      className="inline-flex items-center gap-1.5 border border-slate-900 px-3 py-1.5 text-xs font-mono hover:bg-slate-900 hover:text-white cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add AI Studio Channel
                     </button>
                   </div>
-                ))}
-              </div>
-            </section>
-
-            <section>
-              <h2 className="text-lg font-bold mb-1">Google Cloud Vertex AI Channels</h2>
-              <p className="text-sm text-slate-600 mb-4">
-                Uses official <code className="font-mono">googleapis.com</code> regional endpoints with unified{' '}
-                <code className="font-mono">proxy_url</code> tunneling and fixed-tier deposit hard budget caps.
-              </p>
-              <div className="space-y-4">
-                {cfg.upstreams.vertex.length === 0 ? (
-                  <div className="text-xs font-mono text-slate-500 border-t border-slate-200 pt-3">
-                    No Vertex AI channels configured. Add one in the config.yaml tab.
-                  </div>
                 ) : (
-                  cfg.upstreams.vertex.map((ch) => (
-                    <div key={ch.id} className="border-t border-slate-300 pt-4 flex flex-wrap justify-between gap-4">
-                      <div>
-                        <div className="font-semibold text-base">
-                          {ch.name || ch.id}{' '}
-                          <span className="font-mono text-xs text-teal-800 ml-2">P{ch.priority}</span>
-                          <span className="font-mono text-xs text-slate-500 ml-2">
-                            {ch.enabled ? 'ENABLED' : 'DISABLED'}
-                          </span>
+                  cfg.upstreams.aistudio.map((ch) => {
+                    const badge = channelVerificationBadge('aistudio', ch.id, ch.enabled)
+                    const rowProbe = rowProbes[ch.id]
+                    return (
+                      <div key={ch.id} className="border border-slate-300 bg-white p-5 space-y-3">
+                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                          <div className="space-y-1">
+                            <div className={`font-mono text-xs font-semibold ${badge.color}`}>
+                              {ch.name || ch.id} · P{ch.priority} · {ch.enabled ? 'ENABLED' : 'DISABLED'} · {badge.label}
+                            </div>
+                            <div className="font-mono text-xs text-slate-600">
+                              ID: {ch.id} · {ch.base_url || 'https://generativelanguage.googleapis.com'} · Proxy:{' '}
+                              {sanitizeProxyURL(ch.proxy_url) || 'direct'} · {ch.keys.length}{' '}
+                              {ch.keys.length === 1 ? 'key' : 'keys'}
+                              {rowProbe?.result?.ok && rowProbe.result.model_count
+                                ? ` · ${rowProbe.result.model_count} models`
+                                : ''}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void testSavedChannel('aistudio', ch.id)}
+                              disabled={rowProbe?.loading}
+                              className="border border-slate-900 bg-white px-3 py-1.5 text-xs font-mono hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                            >
+                              {rowProbe?.loading ? 'Testing...' : 'Test'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditAIStudioEditor(ch)}
+                              className="border border-slate-900 bg-white px-3 py-1.5 text-xs font-mono hover:bg-slate-100 cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void toggleUpstreamEnabled('aistudio', ch.id)}
+                              disabled={savingUpstream}
+                              className="border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono text-slate-700 hover:border-slate-900 cursor-pointer"
+                            >
+                              {ch.enabled ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void fetchUpstreamModels(ch.id)}
+                              disabled={fetchingCh === ch.id}
+                              className="inline-flex items-center gap-1.5 border border-slate-900 bg-white px-3 py-1.5 text-xs font-mono hover:bg-slate-900 hover:text-white cursor-pointer disabled:opacity-50"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              {fetchingCh === ch.id ? 'Fetching...' : 'Fetch Live Models'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deleteUpstreamChannel('aistudio', ch.id)}
+                              disabled={savingUpstream}
+                              className="text-red-700 hover:underline px-2 py-1.5 text-xs font-mono cursor-pointer"
+                              title="Delete channel"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 inline" />
+                            </button>
+                          </div>
                         </div>
-                        <div className="font-mono text-xs text-slate-600 mt-1">
-                          Project: {ch.project_id} · Location: {ch.default_location || 'global'} · Auth: {ch.auth_type}{' '}
-                          · Proxy: {sanitizeProxyURL(ch.proxy_url) || 'direct'}
-                        </div>
-                        {ch.budget && (
-                          <div className="font-mono text-xs text-blue-800 mt-1">
-                            Budget Cap: Daily ${ch.budget.daily_usd || 0} / Monthly ${ch.budget.monthly_usd || 0} ·
-                            Max Conc: {ch.budget.max_concurrency || '∞'} (BG: {ch.budget.max_bg_concurrency || '∞'})
+                        {rowProbe && !rowProbe.loading && (rowProbe.result || rowProbe.error) && (
+                          <div
+                            className={`border-l-4 px-3 py-2 font-mono text-xs ${
+                              rowProbe.result?.ok
+                                ? 'border-teal-600 bg-slate-50 text-teal-800'
+                                : 'border-red-600 bg-red-50/60 text-red-700'
+                            }`}
+                          >
+                            {rowProbe.result?.ok
+                              ? rowProbe.result.message
+                              : `Probe failed (${rowProbe.result?.latency_ms ?? 0} ms): ${rowProbe.result?.error || rowProbe.error}`}
                           </div>
                         )}
                       </div>
-                      <button
-                        onClick={() => void fetchUpstreamModels(ch.id)}
-                        disabled={fetchingCh === ch.id}
-                        className="inline-flex items-center gap-1.5 border border-slate-900 px-3 py-1.5 text-xs font-mono hover:bg-slate-900 hover:text-white cursor-pointer h-fit"
+                    )
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Section 2: Google Cloud Vertex AI Channels */}
+            <section className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-bold">Google Cloud Vertex AI Channels</h2>
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    Uses official <code className="font-mono">googleapis.com</code> regional endpoints with unified{' '}
+                    <code className="font-mono">proxy_url</code> tunneling and fixed-tier deposit hard budget caps.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openNewVertexEditor}
+                  className="inline-flex items-center gap-1.5 border border-slate-900 bg-white text-slate-900 px-4 py-2 text-xs font-mono hover:bg-slate-900 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Vertex AI Channel
+                </button>
+              </div>
+
+              {vtxEditor && (
+                <div className="border-t-2 border-b-2 border-slate-900 bg-white py-6 space-y-5">
+                  <div className="flex items-center justify-between gap-4">
+                    <h3 className="text-base font-bold text-slate-900">
+                      {vtxEditor.mode === 'create' ? 'New Vertex AI Channel' : `Edit Vertex AI Channel · ${vtxEditor.originalID}`}
+                    </h3>
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-slate-500">
+                      {vtxEditor.mode === 'create' ? 'INLINE EDITOR · UNSAVED' : 'INLINE EDITOR · EDITING'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Channel ID
+                      </label>
+                      <input
+                        type="text"
+                        value={vtxEditor.id}
+                        disabled={vtxEditor.mode === 'edit'}
+                        onChange={(e) => setVtxEditor({ ...vtxEditor, id: e.target.value })}
+                        placeholder="vertex-prod"
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Priority
+                      </label>
+                      <input
+                        type="number"
+                        value={vtxEditor.priority}
+                        onChange={(e) => setVtxEditor({ ...vtxEditor, priority: e.target.value })}
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Display Name
+                      </label>
+                      <input
+                        type="text"
+                        value={vtxEditor.name}
+                        onChange={(e) => setVtxEditor({ ...vtxEditor, name: e.target.value })}
+                        placeholder="Vertex Prod"
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Auth Type
+                      </label>
+                      <select
+                        value={vtxEditor.auth_type}
+                        onChange={(e) =>
+                          setVtxEditor({
+                            ...vtxEditor,
+                            auth_type: e.target.value as 'service_account' | 'adc' | 'express',
+                          })
+                        }
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        Discover Vertex Models
+                        <option value="service_account">service_account (JSON Key File / Inline JSON)</option>
+                        <option value="adc">adc (Application Default Credentials)</option>
+                        <option value="express">express (Vertex AI Express API Key)</option>
+                      </select>
+                    </div>
+
+                    {vtxEditor.auth_type !== 'express' && (
+                      <>
+                        <div className="space-y-1">
+                          <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                            GCP Project ID
+                          </label>
+                          <input
+                            type="text"
+                            value={vtxEditor.project_id}
+                            onChange={(e) => setVtxEditor({ ...vtxEditor, project_id: e.target.value })}
+                            placeholder="gemmux-prod-4192"
+                            className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                            Default Location
+                          </label>
+                          <input
+                            type="text"
+                            value={vtxEditor.default_location}
+                            onChange={(e) => setVtxEditor({ ...vtxEditor, default_location: e.target.value })}
+                            placeholder="us-central1 or global"
+                            className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {vtxEditor.auth_type === 'service_account' && (
+                      <>
+                        <div className="space-y-1">
+                          <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                            Credentials File Path
+                          </label>
+                          <input
+                            type="text"
+                            value={vtxEditor.credentials_file}
+                            onChange={(e) => setVtxEditor({ ...vtxEditor, credentials_file: e.target.value })}
+                            placeholder="./service-account.json"
+                            className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                            Inline Credentials JSON <span className="text-slate-400">(Optional)</span>
+                          </label>
+                          <input
+                            type="password"
+                            value={vtxEditor.credentials_json}
+                            onChange={(e) => setVtxEditor({ ...vtxEditor, credentials_json: e.target.value })}
+                            placeholder={
+                              vtxEditor.hasRedactedJSON
+                                ? '•••••••• (unchanged — paste new JSON to replace)'
+                                : '{"type":"service_account",...}'
+                            }
+                            className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {vtxEditor.auth_type === 'express' && (
+                      <div className="md:col-span-2 space-y-1">
+                        <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                          Vertex Express API Key
+                        </label>
+                        <input
+                          type="password"
+                          value={vtxEditor.express_api_key}
+                          onChange={(e) => setVtxEditor({ ...vtxEditor, express_api_key: e.target.value })}
+                          placeholder={
+                            vtxEditor.hasRedactedExpress
+                              ? '•••••••• (unchanged — enter new key to rotate)'
+                              : 'AQ.Ab8RN6...'
+                          }
+                          className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                    )}
+
+                    {vtxEditor.auth_type === 'adc' && (
+                      <div className="md:col-span-2 text-xs text-slate-600 font-mono bg-slate-50 border border-slate-200 px-3 py-2">
+                        Uses Google Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS or GCE/Cloud Run
+                        metadata server).
+                      </div>
+                    )}
+
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        Proxy URL <span className="text-slate-400">(Optional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={vtxEditor.proxy_url}
+                        onChange={(e) => setVtxEditor({ ...vtxEditor, proxy_url: e.target.value })}
+                        placeholder="socks5h://127.0.0.1:1080"
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                        GCS Staging Bucket <span className="text-slate-400">(Optional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={vtxEditor.gcs_bucket}
+                        onChange={(e) => setVtxEditor({ ...vtxEditor, gcs_bucket: e.target.value })}
+                        placeholder="my-gemmux-tmp-bucket"
+                        className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-3 py-2 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+
+                    {/* Budget Caps */}
+                    <div className="md:col-span-2 grid grid-cols-2 md:grid-cols-5 gap-3 items-end pt-1">
+                      <div className="space-y-1">
+                        <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                          Daily USD Cap
+                        </label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          value={vtxEditor.daily_usd}
+                          onChange={(e) => setVtxEditor({ ...vtxEditor, daily_usd: e.target.value })}
+                          placeholder="20"
+                          className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-2.5 py-1.5 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                          Monthly USD Cap
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={vtxEditor.monthly_usd}
+                          onChange={(e) => setVtxEditor({ ...vtxEditor, monthly_usd: e.target.value })}
+                          placeholder="200"
+                          className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-2.5 py-1.5 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                          Max Concurrency
+                        </label>
+                        <input
+                          type="number"
+                          value={vtxEditor.max_concurrency}
+                          onChange={(e) => setVtxEditor({ ...vtxEditor, max_concurrency: e.target.value })}
+                          placeholder="20"
+                          className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-2.5 py-1.5 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="block font-mono text-[11px] uppercase tracking-wider text-slate-600">
+                          Max BG Conc.
+                        </label>
+                        <input
+                          type="number"
+                          value={vtxEditor.max_bg_concurrency}
+                          onChange={(e) => setVtxEditor({ ...vtxEditor, max_bg_concurrency: e.target.value })}
+                          placeholder="3"
+                          className="w-full font-mono text-xs text-slate-900 bg-white border border-slate-300 px-2.5 py-1.5 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <label className="inline-flex items-center gap-2 font-mono text-xs text-slate-700 py-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={vtxEditor.enabled}
+                          onChange={(e) => setVtxEditor({ ...vtxEditor, enabled: e.target.checked })}
+                          className="accent-slate-900"
+                        />
+                        Enabled
+                      </label>
+                    </div>
+                  </div>
+
+                  {upstreamFormError && (
+                    <div className="border-l-4 border-red-600 bg-red-50/60 px-4 py-2.5 font-mono text-xs text-red-700">
+                      {upstreamFormError}
+                    </div>
+                  )}
+
+                  {/* Live Probe Status Bar */}
+                  <div
+                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-l-4 px-4 py-3 ${
+                      vtxProbe?.loading
+                        ? 'border-blue-600 bg-blue-50/50'
+                        : vtxProbe?.result?.ok
+                          ? 'border-teal-600 bg-slate-50'
+                          : vtxProbe?.error || (vtxProbe?.result && !vtxProbe.result.ok)
+                            ? 'border-red-600 bg-red-50/60'
+                            : 'border-slate-300 bg-slate-50'
+                    }`}
+                  >
+                    <div
+                      className={`font-mono text-xs ${
+                        vtxProbe?.loading
+                          ? 'text-blue-800'
+                          : vtxProbe?.result?.ok
+                            ? 'text-teal-800'
+                            : vtxProbe?.error || (vtxProbe?.result && !vtxProbe.result.ok)
+                              ? 'text-red-700'
+                              : 'text-slate-600'
+                      }`}
+                    >
+                      {vtxProbe?.loading
+                        ? 'Verifying Google Cloud Vertex AI credentials...'
+                        : vtxProbe?.result?.ok
+                          ? vtxProbe.result.message
+                          : vtxProbe?.result && !vtxProbe.result.ok
+                            ? `Probe failed (${vtxProbe.result.latency_ms} ms): ${vtxProbe.result.error}`
+                            : vtxProbe?.error
+                              ? `Probe failed: ${vtxProbe.error}`
+                              : 'Run Test Connection to validate Vertex AI authentication against Google Cloud.'}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void testVertexDraft()}
+                        disabled={vtxProbe?.loading || savingUpstream}
+                        className="font-mono text-xs text-slate-900 bg-white border border-slate-900 px-3.5 py-1.5 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {vtxProbe?.loading ? 'Testing...' : 'Test Connection'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void saveVertexEditor()}
+                        disabled={savingUpstream}
+                        className="font-mono text-xs bg-slate-900 text-white px-4 py-1.5 hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {savingUpstream ? 'Saving...' : 'Save Channel'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVtxEditor(null)
+                          setVtxProbe(null)
+                          setUpstreamFormError('')
+                        }}
+                        className="font-mono text-xs text-slate-600 px-2.5 py-1.5 hover:text-slate-900 cursor-pointer"
+                      >
+                        Cancel
                       </button>
                     </div>
-                  ))
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-3">
+                {cfg.upstreams.vertex.length === 0 && !vtxEditor ? (
+                  <div className="border border-slate-300 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
+                    <span className="font-mono text-xs text-slate-500">
+                      No Vertex AI channels configured yet.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={openNewVertexEditor}
+                      className="inline-flex items-center gap-1.5 border border-slate-900 px-3 py-1.5 text-xs font-mono hover:bg-slate-900 hover:text-white cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add Vertex AI Channel
+                    </button>
+                  </div>
+                ) : (
+                  cfg.upstreams.vertex.map((ch) => {
+                    const badge = channelVerificationBadge('vertex', ch.id, ch.enabled)
+                    const rowProbe = rowProbes[ch.id]
+                    return (
+                      <div key={ch.id} className="border border-slate-300 bg-white p-5 space-y-3">
+                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                          <div className="space-y-1">
+                            <div className={`font-mono text-xs font-semibold ${badge.color}`}>
+                              {ch.name || ch.id} · P{ch.priority} · {ch.enabled ? 'ENABLED' : 'DISABLED'} · {badge.label}
+                            </div>
+                            <div className="font-mono text-xs text-slate-600">
+                              Project ID: {ch.project_id || '—'} · Location: {ch.default_location || 'global'} · Auth
+                              Type: {ch.auth_type} · Proxy: {sanitizeProxyURL(ch.proxy_url) || 'direct'}
+                            </div>
+                            {ch.budget &&
+                              (ch.budget.daily_usd ||
+                                ch.budget.monthly_usd ||
+                                ch.budget.max_concurrency ||
+                                ch.budget.max_bg_concurrency) && (
+                                <div className="font-mono text-xs text-blue-800">
+                                  Budget Cap: Daily ${ch.budget.daily_usd || 0} / Monthly ${ch.budget.monthly_usd || 0}{' '}
+                                  · Max Conc: {ch.budget.max_concurrency || '∞'} (BG:{' '}
+                                  {ch.budget.max_bg_concurrency || '∞'})
+                                </div>
+                              )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void testSavedChannel('vertex', ch.id)}
+                              disabled={rowProbe?.loading}
+                              className="border border-slate-900 bg-white px-3 py-1.5 text-xs font-mono hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                            >
+                              {rowProbe?.loading ? 'Testing...' : 'Test Connection'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditVertexEditor(ch)}
+                              className="border border-slate-900 bg-white px-3 py-1.5 text-xs font-mono hover:bg-slate-100 cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void toggleUpstreamEnabled('vertex', ch.id)}
+                              disabled={savingUpstream}
+                              className="border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono text-slate-700 hover:border-slate-900 cursor-pointer"
+                            >
+                              {ch.enabled ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void fetchUpstreamModels(ch.id)}
+                              disabled={fetchingCh === ch.id}
+                              className="inline-flex items-center gap-1.5 border border-slate-900 bg-white px-3 py-1.5 text-xs font-mono hover:bg-slate-900 hover:text-white cursor-pointer disabled:opacity-50"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              {fetchingCh === ch.id ? 'Verifying...' : 'Discover Vertex Models'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deleteUpstreamChannel('vertex', ch.id)}
+                              disabled={savingUpstream}
+                              className="text-red-700 hover:underline px-2 py-1.5 text-xs font-mono cursor-pointer"
+                              title="Delete channel"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 inline" />
+                            </button>
+                          </div>
+                        </div>
+                        {rowProbe && !rowProbe.loading && (rowProbe.result || rowProbe.error) && (
+                          <div
+                            className={`border-l-4 px-3 py-2 font-mono text-xs ${
+                              rowProbe.result?.ok
+                                ? 'border-teal-600 bg-slate-50 text-teal-800'
+                                : 'border-red-600 bg-red-50/60 text-red-700'
+                            }`}
+                          >
+                            {rowProbe.result?.ok
+                              ? rowProbe.result.message
+                              : `Probe failed (${rowProbe.result?.latency_ms ?? 0} ms): ${rowProbe.result?.error || rowProbe.error}`}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })
                 )}
               </div>
             </section>

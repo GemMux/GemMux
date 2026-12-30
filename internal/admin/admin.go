@@ -7,10 +7,13 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gemmux/gemmux/internal/catalog"
 	"github.com/gemmux/gemmux/internal/config"
@@ -20,32 +23,35 @@ import (
 	"github.com/gemmux/gemmux/internal/live"
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
+	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	"github.com/gemmux/gemmux/internal/wasmhost"
 )
 
 // Handler serves /api/admin/v1/* endpoints.
 type Handler struct {
-	cfgMgr    *config.Manager
-	catalog   *catalog.Catalog
-	scheduler *scheduler.Scheduler
-	ledger    *ledger.Ledger
-	proxyPool *proxy.Pool
-	files     *files.Manager
-	live      *live.Handler
-	wasm      *wasmhost.Manager
-	injector  *desktop.Injector
-	mux       *http.ServeMux
+	cfgMgr      *config.Manager
+	catalog     *catalog.Catalog
+	scheduler   *scheduler.Scheduler
+	ledger      *ledger.Ledger
+	proxyPool   *proxy.Pool
+	vertexTrans *vertex.Transport
+	files       *files.Manager
+	live        *live.Handler
+	wasm        *wasmhost.Manager
+	injector    *desktop.Injector
+	mux         *http.ServeMux
 }
 
 // New constructs the Admin REST API handler.
 func New(cfgMgr *config.Manager, cat *catalog.Catalog, sched *scheduler.Scheduler, led *ledger.Ledger, pool *proxy.Pool) *Handler {
 	h := &Handler{
-		cfgMgr:    cfgMgr,
-		catalog:   cat,
-		scheduler: sched,
-		ledger:    led,
-		proxyPool: pool,
-		mux:       http.NewServeMux(),
+		cfgMgr:      cfgMgr,
+		catalog:     cat,
+		scheduler:   sched,
+		ledger:      led,
+		proxyPool:   pool,
+		vertexTrans: vertex.New(pool),
+		mux:         http.NewServeMux(),
 	}
 	h.routes()
 	return h
@@ -72,6 +78,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /api/admin/v1/pricing", h.handlePricing)
 	h.mux.HandleFunc("POST /api/admin/v1/pricing/sync", h.handlePricingSync)
 	h.mux.HandleFunc("GET /api/admin/v1/usage", h.handleUsage)
+	h.mux.HandleFunc("POST /api/admin/v1/upstreams/test", h.handleTestUpstream)
 	h.mux.HandleFunc("POST /api/admin/v1/upstreams/fetch-models", h.handleFetchModels)
 	h.mux.HandleFunc("POST /api/admin/v1/models/upsert", h.handleUpsertModel)
 	h.mux.HandleFunc("POST /api/admin/v1/tokens", h.handleCreateToken)
@@ -440,6 +447,388 @@ func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
 }
 
+type upstreamTestRequest struct {
+	Backend   string                  `json:"backend"`
+	ChannelID string                  `json:"channel_id,omitempty"`
+	KeyID     string                  `json:"key_id,omitempty"`
+	AIStudio  *config.AIStudioChannel `json:"aistudio,omitempty"`
+	Vertex    *config.VertexChannel   `json:"vertex,omitempty"`
+}
+
+type upstreamTestResponse struct {
+	OK         bool                        `json:"ok"`
+	Status     string                      `json:"status"` // healthy | invalid
+	Backend    string                      `json:"backend"`
+	ChannelID  string                      `json:"channel_id,omitempty"`
+	KeyID      string                      `json:"key_id,omitempty"`
+	LatencyMS  int64                       `json:"latency_ms"`
+	ModelCount int                         `json:"model_count,omitempty"`
+	Models     []catalog.UpstreamModelInfo `json:"models,omitempty"`
+	Endpoint   string                      `json:"endpoint,omitempty"`
+	Message    string                      `json:"message,omitempty"`
+	Error      string                      `json:"error,omitempty"`
+}
+
+func sanitizeUpstreamError(err error, secrets ...string) string {
+	if err == nil {
+		return ""
+	}
+	msg := proxy.SanitizeError(err)
+	for _, s := range secrets {
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" && len(trimmed) >= 4 {
+			msg = strings.ReplaceAll(msg, trimmed, "[REDACTED]")
+		}
+	}
+	if len(msg) > 320 {
+		msg = msg[:320] + "…"
+	}
+	return msg
+}
+
+func endpointHost(rawURL, fallback string) string {
+	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return fallback
+}
+
+func (h *Handler) handleTestUpstream(w http.ResponseWriter, r *http.Request) {
+	var req upstreamTestRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	cfg := h.cfgMgr.Get()
+	backend := strings.ToLower(strings.TrimSpace(req.Backend))
+	if backend == "" {
+		switch {
+		case req.AIStudio != nil:
+			backend = "aistudio"
+		case req.Vertex != nil:
+			backend = "vertex"
+		case strings.TrimSpace(req.ChannelID) != "":
+			for i := range cfg.Upstreams.AIStudio {
+				if cfg.Upstreams.AIStudio[i].ID == req.ChannelID {
+					backend = "aistudio"
+					break
+				}
+			}
+			if backend == "" {
+				for i := range cfg.Upstreams.Vertex {
+					if cfg.Upstreams.Vertex[i].ID == req.ChannelID {
+						backend = "vertex"
+						break
+					}
+				}
+			}
+		}
+	}
+
+	switch backend {
+	case "aistudio":
+		h.probeAIStudio(w, r, cfg, req)
+	case "vertex":
+		h.probeVertex(w, r, cfg, req)
+	default:
+		if strings.TrimSpace(req.ChannelID) != "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream channel not found"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "backend must be aistudio or vertex"})
+	}
+}
+
+func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *config.Config, req upstreamTestRequest) {
+	var ch config.AIStudioChannel
+	var existing *config.AIStudioChannel
+	lookupID := strings.TrimSpace(req.ChannelID)
+	if lookupID == "" && req.AIStudio != nil {
+		lookupID = strings.TrimSpace(req.AIStudio.ID)
+	}
+	if lookupID != "" {
+		for i := range cfg.Upstreams.AIStudio {
+			if cfg.Upstreams.AIStudio[i].ID == lookupID {
+				existing = &cfg.Upstreams.AIStudio[i]
+				break
+			}
+		}
+	}
+
+	savedLookup := req.AIStudio == nil
+	if req.AIStudio != nil {
+		ch = *req.AIStudio
+		if existing != nil {
+			if restoredProxy, err := restoreSanitizedURL(ch.ProxyURL, existing.ProxyURL, "proxy_url"); err == nil {
+				ch.ProxyURL = restoredProxy
+			}
+			existingKeys := make(map[string]config.AIStudioKey, len(existing.Keys))
+			for _, k := range existing.Keys {
+				if k.ID != "" {
+					existingKeys[k.ID] = k
+				}
+			}
+			keysCopy := make([]config.AIStudioKey, len(ch.Keys))
+			for idx, k := range ch.Keys {
+				if k.APIKey == RedactedSecret {
+					if prev, ok := existingKeys[k.ID]; ok {
+						k.APIKey = prev.APIKey
+					} else if idx < len(existing.Keys) {
+						k.APIKey = existing.Keys[idx].APIKey
+					}
+				}
+				keysCopy[idx] = k
+			}
+			ch.Keys = keysCopy
+		}
+	} else if existing != nil {
+		ch = *existing
+	} else {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "aistudio channel not found"})
+		return
+	}
+
+	if strings.TrimSpace(ch.BaseURL) == "" {
+		ch.BaseURL = "https://generativelanguage.googleapis.com"
+	}
+	ch.BaseURL = strings.TrimRight(ch.BaseURL, "/")
+	host := endpointHost(ch.BaseURL, "generativelanguage.googleapis.com")
+
+	var targetKey *config.AIStudioKey
+	for i := range ch.Keys {
+		k := &ch.Keys[i]
+		if strings.TrimSpace(k.ID) == "" && strings.TrimSpace(ch.ID) != "" {
+			k.ID = fmt.Sprintf("%s-k%d", ch.ID, i+1)
+		}
+		if req.KeyID != "" && k.ID != req.KeyID {
+			continue
+		}
+		if req.KeyID == "" && !k.Enabled && len(ch.Keys) > 1 {
+			continue
+		}
+		if strings.TrimSpace(k.APIKey) != "" {
+			targetKey = k
+			break
+		}
+	}
+
+	start := time.Now()
+	if targetKey == nil {
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "aistudio",
+			ChannelID: ch.ID,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Endpoint:  host,
+			Error:     "no enabled API key configured in channel",
+		})
+		return
+	}
+
+	cand := scheduler.Candidate{
+		BackendFamily:   "aistudio",
+		ChannelID:       ch.ID,
+		ChannelName:     ch.Name,
+		KeyID:           targetKey.ID,
+		ProjectID:       targetKey.ProjectID,
+		AIStudioChannel: &ch,
+		AIStudioKey:     targetKey,
+	}
+
+	if targetKey.APIKey == RedactedSecret {
+		errMsg := "API key is redacted; enter an API key to test"
+		if savedLookup && ch.ID != "" {
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+		}
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "aistudio",
+			ChannelID: ch.ID,
+			KeyID:     targetKey.ID,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Endpoint:  host,
+			Error:     errMsg,
+		})
+		return
+	}
+
+	if config.IsPlaceholderSecret(targetKey.APIKey) {
+		errMsg := "placeholder API key detected; replace with a real Google AI Studio key"
+		if savedLookup && ch.ID != "" {
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+		}
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "aistudio",
+			ChannelID: ch.ID,
+			KeyID:     targetKey.ID,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Endpoint:  host,
+			Error:     errMsg,
+		})
+		return
+	}
+
+	client, err := h.proxyPool.ClientFor(ch.ProxyURL)
+	if err != nil {
+		errMsg := sanitizeUpstreamError(err, targetKey.APIKey)
+		if savedLookup && ch.ID != "" {
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+		}
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "aistudio",
+			ChannelID: ch.ID,
+			KeyID:     targetKey.ID,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Endpoint:  host,
+			Error:     errMsg,
+		})
+		return
+	}
+
+	models, err := catalog.FetchAIStudioModels(r.Context(), client, ch.BaseURL, targetKey.APIKey)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		errMsg := sanitizeUpstreamError(err, targetKey.APIKey)
+		if savedLookup && ch.ID != "" {
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+		}
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "aistudio",
+			ChannelID: ch.ID,
+			KeyID:     targetKey.ID,
+			LatencyMS: latency,
+			Endpoint:  host,
+			Error:     errMsg,
+		})
+		return
+	}
+
+	msg := fmt.Sprintf("Probe passed in %d ms · %d models reachable via %s", latency, len(models), host)
+	if ch.ID != "" && targetKey.ID != "" {
+		h.scheduler.ReportProbeSuccess(cand, fmt.Sprintf("Verified (%d ms · %d models)", latency, len(models)))
+	}
+	writeJSON(w, http.StatusOK, upstreamTestResponse{
+		OK:         true,
+		Status:     "healthy",
+		Backend:    "aistudio",
+		ChannelID:  ch.ID,
+		KeyID:      targetKey.ID,
+		LatencyMS:  latency,
+		ModelCount: len(models),
+		Models:     models,
+		Endpoint:   host,
+		Message:    msg,
+	})
+}
+
+func (h *Handler) probeVertex(w http.ResponseWriter, r *http.Request, cfg *config.Config, req upstreamTestRequest) {
+	var ch config.VertexChannel
+	var existing *config.VertexChannel
+	lookupID := strings.TrimSpace(req.ChannelID)
+	if lookupID == "" && req.Vertex != nil {
+		lookupID = strings.TrimSpace(req.Vertex.ID)
+	}
+	if lookupID != "" {
+		for i := range cfg.Upstreams.Vertex {
+			if cfg.Upstreams.Vertex[i].ID == lookupID {
+				existing = &cfg.Upstreams.Vertex[i]
+				break
+			}
+		}
+	}
+
+	savedLookup := req.Vertex == nil
+	if req.Vertex != nil {
+		ch = *req.Vertex
+		if existing != nil {
+			if restoredProxy, err := restoreSanitizedURL(ch.ProxyURL, existing.ProxyURL, "proxy_url"); err == nil {
+				ch.ProxyURL = restoredProxy
+			}
+			if ch.ExpressAPIKey == RedactedSecret {
+				ch.ExpressAPIKey = existing.ExpressAPIKey
+			}
+			if ch.CredentialsJSON == RedactedSecret {
+				ch.CredentialsJSON = existing.CredentialsJSON
+			}
+		}
+	} else if existing != nil {
+		ch = *existing
+	} else {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "vertex channel not found"})
+		return
+	}
+
+	if strings.TrimSpace(ch.DefaultLocation) == "" {
+		ch.DefaultLocation = "global"
+	}
+	if strings.TrimSpace(ch.AuthType) == "" {
+		switch {
+		case strings.TrimSpace(ch.ExpressAPIKey) != "":
+			ch.AuthType = "express"
+		case strings.TrimSpace(ch.CredentialsJSON) != "" || strings.TrimSpace(ch.CredentialsFile) != "":
+			ch.AuthType = "service_account"
+		default:
+			ch.AuthType = "adc"
+		}
+	}
+
+	cand := scheduler.Candidate{
+		BackendFamily: "vertex",
+		ChannelID:     ch.ID,
+		ChannelName:   ch.Name,
+		KeyID:         "vertex-default",
+		ProjectID:     ch.ProjectID,
+		VertexChannel: &ch,
+	}
+
+	start := time.Now()
+	endpoint, err := h.vertexTrans.Probe(r.Context(), &ch)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		errMsg := sanitizeUpstreamError(err, ch.ExpressAPIKey, ch.CredentialsJSON)
+		if savedLookup && ch.ID != "" {
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+		}
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "vertex",
+			ChannelID: ch.ID,
+			KeyID:     "vertex-default",
+			LatencyMS: latency,
+			Endpoint:  endpoint,
+			Error:     errMsg,
+		})
+		return
+	}
+
+	specs := h.catalog.AllPricingSpecs()
+	msg := fmt.Sprintf("Probe passed in %d ms · %s auth verified via %s", latency, ch.AuthType, endpoint)
+	if ch.ID != "" {
+		h.scheduler.ReportProbeSuccess(cand, fmt.Sprintf("Verified (%d ms · %s)", latency, ch.AuthType))
+	}
+	writeJSON(w, http.StatusOK, upstreamTestResponse{
+		OK:         true,
+		Status:     "healthy",
+		Backend:    "vertex",
+		ChannelID:  ch.ID,
+		KeyID:      "vertex-default",
+		LatencyMS:  latency,
+		ModelCount: len(specs),
+		Endpoint:   endpoint,
+		Message:    msg,
+	})
+}
+
 func (h *Handler) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ChannelID string `json:"channel_id"`
@@ -454,46 +843,83 @@ func (h *Handler) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 		if ch.ID != req.ChannelID {
 			continue
 		}
-		var apiKey string
-		for _, k := range ch.Keys {
-			if k.Enabled && strings.TrimSpace(k.APIKey) != "" {
-				apiKey = k.APIKey
+		var targetKey *config.AIStudioKey
+		for j := range ch.Keys {
+			if ch.Keys[j].Enabled && strings.TrimSpace(ch.Keys[j].APIKey) != "" {
+				targetKey = &ch.Keys[j]
 				break
 			}
 		}
-		if apiKey == "" {
+		if targetKey == nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no enabled API key in channel"})
+			return
+		}
+		cand := scheduler.Candidate{
+			BackendFamily:   "aistudio",
+			ChannelID:       ch.ID,
+			ChannelName:     ch.Name,
+			KeyID:           targetKey.ID,
+			ProjectID:       targetKey.ProjectID,
+			AIStudioChannel: ch,
+			AIStudioKey:     targetKey,
+		}
+		if config.IsPlaceholderSecret(targetKey.APIKey) {
+			errMsg := "placeholder API key detected; replace with a real Google AI Studio key"
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
 			return
 		}
 		client, err := h.proxyPool.ClientFor(ch.ProxyURL)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": proxy.SanitizeError(err)})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": sanitizeUpstreamError(err, targetKey.APIKey)})
 			return
 		}
-		models, err := catalog.FetchAIStudioModels(r.Context(), client, ch.BaseURL, apiKey)
+		start := time.Now()
+		models, err := catalog.FetchAIStudioModels(r.Context(), client, ch.BaseURL, targetKey.APIKey)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": proxy.SanitizeError(err)})
+			errMsg := sanitizeUpstreamError(err, targetKey.APIKey)
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": errMsg})
 			return
 		}
+		h.scheduler.ReportProbeSuccess(cand, fmt.Sprintf("Verified (%d ms · %d models)", time.Since(start).Milliseconds(), len(models)))
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 		return
 	}
 
-	// Vertex publisher catalog baseline (since Vertex does not expose an unauthenticated global model list).
+	// Verify live Vertex credentials before returning the Vertex publisher catalog baseline.
 	for i := range cfg.Upstreams.Vertex {
-		if cfg.Upstreams.Vertex[i].ID == req.ChannelID {
-			specs := h.catalog.AllPricingSpecs()
-			models := make([]catalog.UpstreamModelInfo, 0, len(specs))
-			for _, s := range specs {
-				models = append(models, catalog.UpstreamModelInfo{
-					ID:          s.ModelID,
-					DisplayName: s.ModelID,
-					Source:      "vertex",
-				})
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"models": models})
+		ch := &cfg.Upstreams.Vertex[i]
+		if ch.ID != req.ChannelID {
+			continue
+		}
+		cand := scheduler.Candidate{
+			BackendFamily: "vertex",
+			ChannelID:     ch.ID,
+			ChannelName:   ch.Name,
+			KeyID:         "vertex-default",
+			ProjectID:     ch.ProjectID,
+			VertexChannel: ch,
+		}
+		start := time.Now()
+		if _, err := h.vertexTrans.Probe(r.Context(), ch); err != nil {
+			errMsg := sanitizeUpstreamError(err, ch.ExpressAPIKey, ch.CredentialsJSON)
+			h.scheduler.ReportProbeFailure(cand, errMsg)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": errMsg})
 			return
 		}
+		h.scheduler.ReportProbeSuccess(cand, fmt.Sprintf("Verified (%d ms · %s)", time.Since(start).Milliseconds(), ch.AuthType))
+		specs := h.catalog.AllPricingSpecs()
+		models := make([]catalog.UpstreamModelInfo, 0, len(specs))
+		for _, s := range specs {
+			models = append(models, catalog.UpstreamModelInfo{
+				ID:          s.ModelID,
+				DisplayName: s.ModelID,
+				Source:      "vertex",
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"models": models})
+		return
 	}
 
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream channel not found"})

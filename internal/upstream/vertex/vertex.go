@@ -9,7 +9,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -26,9 +28,10 @@ const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 
 // Transport manages Vertex AI OAuth2 token caches and dispatches requests.
 type Transport struct {
-	pool    *proxy.Pool
-	mu      sync.RWMutex
-	sources map[string]oauth2.TokenSource
+	pool         *proxy.Pool
+	mu           sync.RWMutex
+	sources      map[string]oauth2.TokenSource
+	probeBaseURL string // test-only override; production strictly uses official googleapis.com hosts
 }
 
 // New creates a Vertex AI transport backed by a shared proxy pool.
@@ -119,6 +122,131 @@ func (t *Transport) AccessToken(ctx context.Context, ch *config.VertexChannel) (
 // HTTPClient returns the pooled proxy-aware HTTP client for ch.
 func (t *Transport) HTTPClient(ch *config.VertexChannel) (*http.Client, error) {
 	return t.pool.ClientFor(ch.ProxyURL)
+}
+
+// SetProbeBaseURLForTesting overrides the Google Cloud probe endpoint in unit tests.
+func (t *Transport) SetProbeBaseURLForTesting(baseURL string) {
+	t.mu.Lock()
+	t.probeBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	t.mu.Unlock()
+}
+
+// Probe validates Vertex AI channel authentication (service_account, adc, or express)
+// and performs a lightweight authenticated Google Cloud check over the channel's proxy_url.
+func (t *Transport) Probe(ctx context.Context, ch *config.VertexChannel) (string, error) {
+	if ch == nil {
+		return "", fmt.Errorf("vertex channel configuration is required")
+	}
+	client, err := t.pool.ClientFor(ch.ProxyURL)
+	if err != nil {
+		return "", fmt.Errorf("vertex proxy init: %w", err)
+	}
+
+	authType := strings.ToLower(strings.TrimSpace(ch.AuthType))
+	if authType == "" {
+		switch {
+		case strings.TrimSpace(ch.ExpressAPIKey) != "":
+			authType = "express"
+		case strings.TrimSpace(ch.CredentialsJSON) != "" || strings.TrimSpace(ch.CredentialsFile) != "":
+			authType = "service_account"
+		default:
+			authType = "adc"
+		}
+	}
+
+	t.mu.RLock()
+	overrideBase := t.probeBaseURL
+	t.mu.RUnlock()
+
+	if authType == "express" {
+		key := strings.TrimSpace(ch.ExpressAPIKey)
+		if key == "" {
+			return "aiplatform.googleapis.com", fmt.Errorf("vertex express channel %q requires express_api_key", ch.ID)
+		}
+		if config.IsPlaceholderSecret(key) {
+			return "aiplatform.googleapis.com", fmt.Errorf("vertex express channel %q uses a placeholder express_api_key", ch.ID)
+		}
+		var targetURL string
+		if overrideBase != "" {
+			targetURL = overrideBase + "/v1beta/models?pageSize=1&key=" + url.QueryEscape(key)
+		} else {
+			targetURL, err = vertexnorm.BuildVertexExpressURL("/v1beta/models", "pageSize=1", key)
+			if err != nil {
+				return "aiplatform.googleapis.com", err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return "aiplatform.googleapis.com", err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return "aiplatform.googleapis.com", fmt.Errorf("vertex express probe failed: %w", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return "aiplatform.googleapis.com", nil
+		}
+		if resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden ||
+			(resp.StatusCode == http.StatusBadRequest && bytes.Contains(body, []byte("API_KEY_INVALID"))) {
+			return "aiplatform.googleapis.com", fmt.Errorf("vertex express authentication failed (HTTP %d)", resp.StatusCode)
+		}
+		return "aiplatform.googleapis.com", fmt.Errorf("vertex express probe returned HTTP %d", resp.StatusCode)
+	}
+
+	if strings.TrimSpace(ch.ProjectID) == "" {
+		return "", fmt.Errorf("vertex channel %q requires project_id", ch.ID)
+	}
+
+	probeCh := *ch
+	probeCh.AuthType = authType
+	ts, err := t.buildTokenSource(&probeCh, client)
+	if err != nil {
+		return "", fmt.Errorf("vertex %s authentication failed: %w", authType, err)
+	}
+	tok, err := ts.Token()
+	if err != nil {
+		return "", fmt.Errorf("vertex %s token exchange failed: %w", authType, err)
+	}
+
+	loc := strings.TrimSpace(ch.DefaultLocation)
+	if loc == "" {
+		loc = "global"
+	}
+	endpoint := "aiplatform.googleapis.com"
+	baseURL := "https://aiplatform.googleapis.com"
+	if loc != "global" {
+		endpoint = fmt.Sprintf("%s-aiplatform.googleapis.com", loc)
+		baseURL = "https://" + endpoint
+	}
+	if overrideBase != "" {
+		baseURL = overrideBase
+	}
+	targetURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s", baseURL, url.PathEscape(ch.ProjectID), url.PathEscape(loc))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return endpoint, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		return endpoint, fmt.Errorf("vertex connectivity check failed: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return endpoint, nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return endpoint, fmt.Errorf("vertex authentication/permission denied for project %q in %q (HTTP %d)", ch.ProjectID, loc, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return endpoint, fmt.Errorf("vertex project %q or location %q not found (HTTP 404)", ch.ProjectID, loc)
+	}
+	return endpoint, fmt.Errorf("vertex probe returned HTTP %d", resp.StatusCode)
 }
 
 func (t *Transport) accessToken(ctx context.Context, ch *config.VertexChannel, proxyClient *http.Client) (string, error) {

@@ -781,3 +781,173 @@ func TestAdminDesktopInjectResolvesTokenIDServerSide(t *testing.T) {
 		t.Fatalf("expected 400 for unknown token_id, got %d", missRec.Code)
 	}
 }
+
+func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
+	// Mock AI Studio endpoint.
+	aisSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") == "AIzaSyLiveValidKey999" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-4-neon","displayName":"Gemini 4 Neon"},{"name":"models/gemini-3.8-flash","displayName":"Gemini 3.8 Flash"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"API key invalid: ` + r.Header.Get("x-goog-api-key") + `"}}`))
+	}))
+	defer aisSrv.Close()
+
+	// Mock Vertex Express endpoint.
+	vtxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") == "vtx-live-express-valid" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"API_KEY_INVALID"}}`))
+	}))
+	defer vtxSrv.Close()
+
+	dir := t.TempDir()
+	cfgMgr, err := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	sched := scheduler.New()
+	h := New(cfgMgr, catalog.New(), sched, led, proxy.NewPool())
+	h.vertexTrans.SetProbeBaseURLForTesting(vtxSrv.URL)
+
+	// 1. Test unsaved AI Studio channel with placeholder key -> ok=false, clear error, config untouched.
+	phReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/test", strings.NewReader(`{
+		"backend": "aistudio",
+		"aistudio": {
+			"id": "ais-new",
+			"base_url": "`+aisSrv.URL+`",
+			"keys": [{"id": "k1", "api_key": "AIzaSy-REPLACE-ME", "enabled": true}]
+		}
+	}`))
+	phReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	phRec := httptest.NewRecorder()
+	h.ServeHTTP(phRec, phReq)
+	if phRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for probe response, got %d: %s", phRec.Code, phRec.Body.String())
+	}
+	var phResp upstreamTestResponse
+	if err := json.Unmarshal(phRec.Body.Bytes(), &phResp); err != nil {
+		t.Fatalf("decode placeholder probe response: %v", err)
+	}
+	if phResp.OK || phResp.Status != "invalid" || !strings.Contains(phResp.Error, "placeholder") {
+		t.Fatalf("unexpected placeholder probe response: %+v", phResp)
+	}
+
+	// 2. Test unsaved AI Studio channel with bad key -> ok=false and raw key must NOT leak in response.
+	badReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/test", strings.NewReader(`{
+		"backend": "aistudio",
+		"aistudio": {
+			"id": "ais-new",
+			"base_url": "`+aisSrv.URL+`",
+			"keys": [{"id": "k1", "api_key": "AIzaSySuperSecretBadKey", "enabled": true}]
+		}
+	}`))
+	badReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if strings.Contains(badRec.Body.String(), "AIzaSySuperSecretBadKey") {
+		t.Fatalf("probe error leaked raw API key: %s", badRec.Body.String())
+	}
+
+	// 3. Test unsaved AI Studio channel with valid key -> ok=true, model_count=2, config still untouched.
+	okReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/test", strings.NewReader(`{
+		"backend": "aistudio",
+		"aistudio": {
+			"id": "ais-primary",
+			"base_url": "`+aisSrv.URL+`",
+			"keys": [{"id": "ais-primary-k1", "api_key": "AIzaSyLiveValidKey999", "enabled": true}]
+		}
+	}`))
+	okReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+	var okResp upstreamTestResponse
+	if err := json.Unmarshal(okRec.Body.Bytes(), &okResp); err != nil {
+		t.Fatalf("decode ok probe response: %v", err)
+	}
+	if !okResp.OK || okResp.Status != "healthy" || okResp.ModelCount != 2 {
+		t.Fatalf("expected healthy probe with 2 models, got %+v", okResp)
+	}
+	if len(cfgMgr.Get().Upstreams.AIStudio) != 0 {
+		t.Fatalf("probe must not modify config.yaml")
+	}
+
+	// 4. Save Vertex channels (one broken express, one valid express) and verify handleFetchModels enforces live auth.
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Upstreams.Vertex = []config.VertexChannel{
+			{
+				ID:            "vtx-broken",
+				Name:          "Broken Vertex",
+				Enabled:       true,
+				Priority:      2,
+				AuthType:      "express",
+				ExpressAPIKey: "vtx-bad-secret-key",
+			},
+			{
+				ID:            "vtx-good",
+				Name:          "Good Vertex",
+				Enabled:       true,
+				Priority:      2,
+				AuthType:      "express",
+				ExpressAPIKey: "vtx-live-express-valid",
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed vertex channels: %v", err)
+	}
+
+	// Broken Vertex channel MUST fail Discover Vertex Models instead of returning local pricing catalog.
+	brokenFetch := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models", strings.NewReader(`{"channel_id":"vtx-broken"}`))
+	brokenFetch.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	brokenRec := httptest.NewRecorder()
+	h.ServeHTTP(brokenRec, brokenFetch)
+	if brokenRec.Code == http.StatusOK {
+		t.Fatalf("expected Discover Vertex Models to fail for broken auth, got 200: %s", brokenRec.Body.String())
+	}
+	if strings.Contains(brokenRec.Body.String(), "vtx-bad-secret-key") {
+		t.Fatalf("Discover Vertex Models leaked raw express key: %s", brokenRec.Body.String())
+	}
+
+	// Good Vertex channel passes live auth and returns catalog models, transitioning health to healthy.
+	goodFetch := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models", strings.NewReader(`{"channel_id":"vtx-good"}`))
+	goodFetch.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	goodRec := httptest.NewRecorder()
+	h.ServeHTTP(goodRec, goodFetch)
+	if goodRec.Code != http.StatusOK {
+		t.Fatalf("expected Discover Vertex Models to succeed for valid auth, got %d: %s", goodRec.Code, goodRec.Body.String())
+	}
+	var fetched struct {
+		Models []catalog.UpstreamModelInfo `json:"models"`
+	}
+	if err := json.Unmarshal(goodRec.Body.Bytes(), &fetched); err != nil || len(fetched.Models) == 0 {
+		t.Fatalf("expected non-empty Vertex model catalog, got err=%v count=%d", err, len(fetched.Models))
+	}
+
+	snap := sched.HealthSnapshot(cfgMgr.Get())
+	states := make(map[string]string, len(snap))
+	for _, st := range snap {
+		states[st.ChannelID] = st.State
+	}
+	if states["vtx-broken"] != "invalid" {
+		t.Fatalf("expected vtx-broken health state invalid, got %q", states["vtx-broken"])
+	}
+	if states["vtx-good"] != "healthy" {
+		t.Fatalf("expected vtx-good health state healthy, got %q", states["vtx-good"])
+	}
+}

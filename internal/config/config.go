@@ -418,6 +418,34 @@ func (c *Config) ApplyDefaults() {
 	}
 }
 
+// IsPlaceholderSecret reports whether v looks like an unreplaced example or template secret.
+func IsPlaceholderSecret(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "file://") || (strings.HasPrefix(trimmed, "${") && strings.HasSuffix(trimmed, "}")) {
+		return false
+	}
+	upper := strings.ToUpper(trimmed)
+	for _, marker := range []string{
+		"REPLACE-ME",
+		"REPLACE_ME",
+		"YOUR_API_KEY",
+		"YOUR-API-KEY",
+		"YOUR_KEY",
+		"YOUR-KEY",
+		"INSERT_API_KEY",
+		"INSERT-API-KEY",
+		"PLACEHOLDER",
+	} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return upper == "CHANGE-ME" || upper == "CHANGE_ME"
+}
+
 // Validate checks structural invariants before activating or saving a Config.
 func (c *Config) Validate() error {
 	switch c.Storage.Driver {
@@ -438,6 +466,20 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate upstream channel id %q", ch.ID)
 		}
 		seenChannels[ch.ID] = true
+		if ch.Enabled {
+			for idx, k := range ch.Keys {
+				if !k.Enabled {
+					continue
+				}
+				if IsPlaceholderSecret(k.APIKey) {
+					keyLabel := strings.TrimSpace(k.ID)
+					if keyLabel == "" {
+						keyLabel = fmt.Sprintf("keys[%d]", idx)
+					}
+					return fmt.Errorf("aistudio channel %q key %q uses a placeholder api_key; replace it with a real Google AI Studio key", ch.ID, keyLabel)
+				}
+			}
+		}
 	}
 	for _, ch := range c.Upstreams.Vertex {
 		if strings.TrimSpace(ch.ID) == "" {
@@ -449,6 +491,22 @@ func (c *Config) Validate() error {
 		seenChannels[ch.ID] = true
 		if ch.AuthType != "express" && strings.TrimSpace(ch.ProjectID) == "" {
 			return fmt.Errorf("vertex channel %q requires project_id", ch.ID)
+		}
+		if ch.Enabled {
+			if strings.EqualFold(ch.AuthType, "express") && IsPlaceholderSecret(ch.ExpressAPIKey) {
+				return fmt.Errorf("vertex channel %q uses a placeholder express_api_key; replace it with a real key", ch.ID)
+			}
+			if strings.EqualFold(ch.AuthType, "service_account") &&
+				strings.TrimSpace(ch.CredentialsJSON) == "" &&
+				strings.TrimSpace(ch.CredentialsFile) != "" {
+				info, err := os.Stat(ch.CredentialsFile)
+				if err != nil {
+					return fmt.Errorf("vertex channel %q credentials_file %q not accessible: %w", ch.ID, ch.CredentialsFile, err)
+				}
+				if info.IsDir() {
+					return fmt.Errorf("vertex channel %q credentials_file %q is a directory", ch.ID, ch.CredentialsFile)
+				}
+			}
 		}
 	}
 	seenTokens := make(map[string]bool)
