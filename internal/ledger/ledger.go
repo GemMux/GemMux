@@ -886,6 +886,15 @@ func (l *Ledger) SnapshotStats() []ScopeStats {
 	}
 	l.mu.RUnlock()
 
+	if l.redisGate != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		stats, err := l.redisGate.SnapshotStats(ctx, now, keys)
+		cancel()
+		if err == nil {
+			return stats
+		}
+	}
+
 	out := make([]ScopeStats, 0, len(keys))
 	for i, k := range keys {
 		sc := vals[i]
