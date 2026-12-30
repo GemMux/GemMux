@@ -271,11 +271,11 @@ func TestGatewayModelGetCountTokensDecisionsUnlistedAndPinnedUpstream(t *testing
 		})
 		c.Upstreams.Vertex = []config.VertexChannel{
 			{
-				ID:       "vtx-p0",
-				Enabled:  true,
-				Priority: 0, // Higher priority than AI Studio!
-				ProjectID: "dummy-proj",
-				AuthType: "service_account",
+				ID:              "vtx-p0",
+				Enabled:         true,
+				Priority:        0, // Higher priority than AI Studio!
+				ProjectID:       "dummy-proj",
+				AuthType:        "service_account",
 				CredentialsJSON: `{"type":"invalid"}`,
 			},
 		}
@@ -449,6 +449,84 @@ func TestGatewaySanitizesVertexExpressAndProxyErrors(t *testing.T) {
 	for _, forbidden := range []string{"baduser", "badpass", "AIzaSySecretExpressKey999"} {
 		if strings.Contains(badBody, forbidden) {
 			t.Fatalf("gateway 502 response leaked %q: %s", forbidden, badBody)
+		}
+	}
+}
+
+func TestGatewayBackground2xxWithoutResourceIDReleasesLease(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// 2xx background response intentionally missing "id".
+		_, _ = w.Write([]byte(`{"status":"in_progress","usage":{"total_input_tokens":500,"total_output_tokens":100}}`))
+	}))
+	defer mock.Close()
+
+	gw, led, _ := setupTestGateway(t, mock.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", bytes.NewReader([]byte(`{"model":"deep-research-preview-04-2026","background":true,"input":"Missing ID test"}`)))
+	req.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	for _, s := range led.SnapshotStats() {
+		if s.InflightDepositUSD != 0 || s.InflightBGConcurrency != 0 || s.InflightConcurrency != 0 {
+			t.Fatalf("expected zero leaked inflight holds when 2xx background response lacks id, got %+v", s)
+		}
+	}
+}
+
+type panickingResponseWriter struct {
+	hdr http.Header
+}
+
+func (p *panickingResponseWriter) Header() http.Header {
+	if p.hdr == nil {
+		p.hdr = make(http.Header)
+	}
+	return p.hdr
+}
+
+func (p *panickingResponseWriter) WriteHeader(int) {
+	panic("simulated panic in handleSuccessResponse")
+}
+
+func (p *panickingResponseWriter) Write([]byte) (int, error) {
+	panic("simulated panic in handleSuccessResponse")
+}
+
+func TestGatewayPanicInHandleSuccessResponseReleasesLease(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`))
+	}))
+	defer mock.Close()
+
+	gw, led, _ := setupTestGateway(t, mock.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", bytes.NewReader([]byte(`{"contents":[{"role":"user","parts":[{"text":"panic test"}]}]}`)))
+	req.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+
+	var panicked bool
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		gw.ServeHTTP(&panickingResponseWriter{}, req)
+	}()
+
+	if !panicked {
+		t.Fatalf("expected panic from panickingResponseWriter")
+	}
+
+	for _, s := range led.SnapshotStats() {
+		if s.InflightDepositUSD != 0 || s.InflightConcurrency != 0 || s.InflightBGConcurrency != 0 {
+			t.Fatalf("expected defer lease.Release() to free lease after panic, got %+v", s)
 		}
 	}
 }

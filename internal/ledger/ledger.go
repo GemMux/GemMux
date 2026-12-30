@@ -94,16 +94,70 @@ type Lease struct {
 	bgBound         atomic.Bool
 }
 
+// BudgetResolver looks up the current live TokenBudget and ChannelBudget for a
+// token ID and channel ID so background settlements after restarts or on other
+// cluster replicas still evaluate current budget alert webhooks and limits.
+type BudgetResolver func(tokenID, channelID string) (tokenBudget, channelBudget config.BudgetConfig)
+
+// BudgetResolverFromConfig builds a BudgetResolver backed by a live config getter
+// (such as (*config.Manager).Get).
+func BudgetResolverFromConfig(getCfg func() *config.Config) BudgetResolver {
+	return func(tokenID, channelID string) (config.BudgetConfig, config.BudgetConfig) {
+		var tb, cb config.BudgetConfig
+		if getCfg == nil {
+			return tb, cb
+		}
+		cfg := getCfg()
+		if cfg == nil {
+			return tb, cb
+		}
+		if tokenID != "" {
+			for i := range cfg.Tokens {
+				if cfg.Tokens[i].ID == tokenID {
+					tb = cfg.Tokens[i].Budget
+					break
+				}
+			}
+		}
+		if channelID != "" {
+			found := false
+			for i := range cfg.Upstreams.AIStudio {
+				if cfg.Upstreams.AIStudio[i].ID == channelID {
+					cb = cfg.Upstreams.AIStudio[i].Budget
+					found = true
+					break
+				}
+			}
+			if !found {
+				for i := range cfg.Upstreams.Vertex {
+					if cfg.Upstreams.Vertex[i].ID == channelID {
+						cb = cfg.Upstreams.Vertex[i].Budget
+						break
+					}
+				}
+			}
+		}
+		return tb, cb
+	}
+}
+
+const defaultReaperInterval = 30 * time.Second
+
 // Ledger owns the durable SQL connection (SQLite WAL default or PostgreSQL),
 // optional Redis Lua distributed gate, and real-time in-memory spend/deposit counters.
 type Ledger struct {
-	db          *sql.DB
-	dialect     string // sqlite | postgres
-	redisGate   *RedisGate
-	mu          sync.RWMutex
-	scopes      map[string]*scopeCounters
-	bgLeases    sync.Map // interactionID -> *bgDepositState
-	webhookHTTP *http.Client
+	db             *sql.DB
+	dialect        string // sqlite | postgres
+	redisGate      *RedisGate
+	mu             sync.RWMutex
+	scopes         map[string]*scopeCounters
+	bgLeases       sync.Map // interactionID -> *bgDepositState
+	budgetResolver BudgetResolver
+	webhookHTTP    *http.Client
+	nowFn          func() time.Time
+	reaperMu       sync.Mutex
+	reaperCancel   context.CancelFunc
+	reaperDone     chan struct{}
 }
 
 type bgDepositState struct {
@@ -113,6 +167,15 @@ type bgDepositState struct {
 	DepositMicroUSD int64
 	TokenBudget     config.BudgetConfig
 	ChannelBudget   config.BudgetConfig
+	ExpiresAt       time.Time
+	localReleased   atomic.Bool
+}
+
+type bgDepositRecord struct {
+	InteractionID   string
+	TokenID         string
+	ChannelID       string
+	DepositMicroUSD int64
 	ExpiresAt       time.Time
 }
 
@@ -183,6 +246,7 @@ func OpenWithStorage(ctx context.Context, sqlitePath string, storage config.Stor
 		redisGate:   rg,
 		scopes:      make(map[string]*scopeCounters),
 		webhookHTTP: &http.Client{Timeout: 8 * time.Second},
+		nowFn:       func() time.Time { return time.Now().UTC() },
 	}
 	if err := l.migrate(); err != nil {
 		_ = l.Close()
@@ -192,6 +256,7 @@ func OpenWithStorage(ctx context.Context, sqlitePath string, storage config.Stor
 		_ = l.Close()
 		return nil, err
 	}
+	l.startReaper(defaultReaperInterval)
 	return l, nil
 }
 
@@ -237,11 +302,76 @@ func (l *Ledger) DB() *sql.DB {
 	return l.db
 }
 
-// Close closes the underlying SQL database and optional Redis gate.
+// SetBudgetResolver registers a live configuration lookup used when settling
+// background jobs (e.g. after server restarts or cross-replica completions).
+func (l *Ledger) SetBudgetResolver(fn BudgetResolver) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.budgetResolver = fn
+	l.mu.Unlock()
+}
+
+func (l *Ledger) now() time.Time {
+	if l != nil && l.nowFn != nil {
+		return l.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (l *Ledger) startReaper(interval time.Duration) {
+	if l == nil || interval <= 0 {
+		return
+	}
+	l.stopReaper()
+	l.reaperMu.Lock()
+	reapCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	l.reaperCancel = cancel
+	l.reaperDone = done
+	l.reaperMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-reapCtx.Done():
+				return
+			case <-ticker.C:
+				l.reapExpiredBackgroundDeposits(l.now())
+			}
+		}
+	}()
+}
+
+func (l *Ledger) stopReaper() {
+	if l == nil {
+		return
+	}
+	l.reaperMu.Lock()
+	cancel := l.reaperCancel
+	done := l.reaperDone
+	l.reaperCancel = nil
+	l.reaperDone = nil
+	l.reaperMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// Close stops the background deposit reaper and closes the underlying SQL database and optional Redis gate.
 func (l *Ledger) Close() error {
 	if l == nil {
 		return nil
 	}
+	l.stopReaper()
 	var firstErr error
 	if l.redisGate != nil {
 		if err := l.redisGate.Close(); err != nil {
@@ -500,8 +630,26 @@ func (l *Ledger) Reserve(
 	isBackground bool,
 	tokenBudget, channelBudget config.BudgetConfig,
 ) (*Lease, error) {
-	now := time.Now().UTC()
+	now := l.now()
+	lease, err := l.tryReserveOnce(now, tokenID, channelID, depositMicroUSD, isBackground, tokenBudget, channelBudget)
+	if err == nil {
+		return lease, nil
+	}
+	if (isBackground && errors.Is(err, ErrConcurrencyExceeded)) || errors.Is(err, ErrBudgetExceeded) {
+		if l.reapExpiredBackgroundDeposits(now) > 0 {
+			return l.tryReserveOnce(now, tokenID, channelID, depositMicroUSD, isBackground, tokenBudget, channelBudget)
+		}
+	}
+	return nil, err
+}
 
+func (l *Ledger) tryReserveOnce(
+	now time.Time,
+	tokenID, channelID string,
+	depositMicroUSD int64,
+	isBackground bool,
+	tokenBudget, channelBudget config.BudgetConfig,
+) (*Lease, error) {
 	if l.redisGate != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -603,7 +751,7 @@ func (ls *Lease) Settle(entry UsageLogEntry) {
 	}
 	ls.ledger.settleInternal(
 		ls.tokenID, ls.channelID,
-		ls.depositMicroUSD, ls.isBackground, true,
+		ls.depositMicroUSD, ls.isBackground, true, true,
 		ls.tokenBudget, ls.channelBudget,
 		entry,
 	)
@@ -621,19 +769,8 @@ func (ls *Lease) KeepForBackgroundJob(interactionID string, ttl time.Duration) e
 	if ttl <= 0 {
 		ttl = 2 * time.Hour
 	}
-	now := time.Now().UTC()
+	now := ls.ledger.now()
 	exp := now.Add(ttl)
-
-	state := &bgDepositState{
-		InteractionID:   interactionID,
-		TokenID:         ls.tokenID,
-		ChannelID:       ls.channelID,
-		DepositMicroUSD: ls.depositMicroUSD,
-		TokenBudget:     ls.tokenBudget,
-		ChannelBudget:   ls.channelBudget,
-		ExpiresAt:       exp,
-	}
-	ls.ledger.bgLeases.Store(interactionID, state)
 
 	_, err := ls.ledger.db.Exec(
 		ls.ledger.q(`INSERT INTO active_background_deposits (interaction_id, token_id, channel_id, deposit_micro_usd, created_at, expires_at)
@@ -646,24 +783,199 @@ func (ls *Lease) KeepForBackgroundJob(interactionID string, ttl time.Duration) e
 		   expires_at = excluded.expires_at`),
 		interactionID, ls.tokenID, ls.channelID, ls.depositMicroUSD, now.Unix(), exp.Unix(),
 	)
-	return err
+	if err != nil {
+		ls.bgBound.Store(false)
+		return err
+	}
+
+	state := &bgDepositState{
+		InteractionID:   interactionID,
+		TokenID:         ls.tokenID,
+		ChannelID:       ls.channelID,
+		DepositMicroUSD: ls.depositMicroUSD,
+		TokenBudget:     ls.tokenBudget,
+		ChannelBudget:   ls.channelBudget,
+		ExpiresAt:       exp,
+	}
+	ls.ledger.bgLeases.Store(interactionID, state)
+	return nil
 }
 
 // CompleteBackgroundJob releases a held background job deposit and settles real usage cost.
+// Ownership is claimed atomically from active_background_deposits so cross-replica polls
+// settle exactly once and never double-release when racing with the expiry reaper.
 func (l *Ledger) CompleteBackgroundJob(interactionID string, entry UsageLogEntry) bool {
-	raw, ok := l.bgLeases.LoadAndDelete(interactionID)
-	if !ok {
+	if l == nil || interactionID == "" {
 		return false
 	}
-	st := raw.(*bgDepositState)
-	_, _ = l.db.Exec(l.q(`DELETE FROM active_background_deposits WHERE interaction_id = ?`), interactionID)
+
+	claimed, ok := l.claimBackgroundDepositSQL(interactionID)
+	raw, hadLocal := l.bgLeases.LoadAndDelete(interactionID)
+
+	if !ok {
+		// Another replica or the reaper already claimed the SQL row.
+		// If this replica still had a local in-memory hold, release only local counters once.
+		if hadLocal {
+			st := raw.(*bgDepositState)
+			if st.localReleased.CompareAndSwap(false, true) {
+				l.releaseLocalBG(l.now(), st.TokenID, st.ChannelID, st.DepositMicroUSD)
+			}
+		}
+		return false
+	}
+
+	var fallbackTokBudget, fallbackChBudget config.BudgetConfig
+	releaseLocal := false
+	if hadLocal {
+		st := raw.(*bgDepositState)
+		fallbackTokBudget = st.TokenBudget
+		fallbackChBudget = st.ChannelBudget
+		releaseLocal = st.localReleased.CompareAndSwap(false, true)
+	}
+
+	if entry.TokenID == "" {
+		entry.TokenID = claimed.TokenID
+	}
+	if entry.ChannelID == "" {
+		entry.ChannelID = claimed.ChannelID
+	}
+
+	tokBudget, chBudget := l.resolveBudgets(claimed.TokenID, claimed.ChannelID, fallbackTokBudget, fallbackChBudget)
 	l.settleInternal(
-		st.TokenID, st.ChannelID,
-		st.DepositMicroUSD, true, true,
-		st.TokenBudget, st.ChannelBudget,
+		claimed.TokenID, claimed.ChannelID,
+		claimed.DepositMicroUSD, true, releaseLocal, true,
+		tokBudget, chBudget,
 		entry,
 	)
 	return true
+}
+
+func (l *Ledger) resolveBudgets(tokenID, channelID string, fallbackToken, fallbackChannel config.BudgetConfig) (config.BudgetConfig, config.BudgetConfig) {
+	l.mu.RLock()
+	resolver := l.budgetResolver
+	l.mu.RUnlock()
+	if resolver != nil {
+		return resolver(tokenID, channelID)
+	}
+	return fallbackToken, fallbackChannel
+}
+
+func (l *Ledger) claimBackgroundDepositSQL(interactionID string) (bgDepositRecord, bool) {
+	if l == nil || l.db == nil || interactionID == "" {
+		return bgDepositRecord{}, false
+	}
+	var rec bgDepositRecord
+	var exp int64
+	err := l.db.QueryRow(
+		l.q(`DELETE FROM active_background_deposits
+		 WHERE interaction_id = ?
+		 RETURNING interaction_id, token_id, channel_id, deposit_micro_usd, expires_at`),
+		interactionID,
+	).Scan(&rec.InteractionID, &rec.TokenID, &rec.ChannelID, &rec.DepositMicroUSD, &exp)
+	if err != nil {
+		return bgDepositRecord{}, false
+	}
+	rec.ExpiresAt = time.Unix(exp, 0).UTC()
+	return rec, true
+}
+
+func (l *Ledger) claimExpiredBackgroundDepositsSQL(now time.Time) []bgDepositRecord {
+	if l == nil || l.db == nil {
+		return nil
+	}
+	rows, err := l.db.Query(
+		l.q(`DELETE FROM active_background_deposits
+		 WHERE expires_at < ?
+		 RETURNING interaction_id, token_id, channel_id, deposit_micro_usd, expires_at`),
+		now.Unix(),
+	)
+	if err != nil {
+		return nil
+	}
+	var out []bgDepositRecord
+	for rows.Next() {
+		var rec bgDepositRecord
+		var exp int64
+		if err := rows.Scan(&rec.InteractionID, &rec.TokenID, &rec.ChannelID, &rec.DepositMicroUSD, &exp); err == nil {
+			rec.ExpiresAt = time.Unix(exp, 0).UTC()
+			out = append(out, rec)
+		}
+	}
+	_ = rows.Close()
+	return out
+}
+
+func (l *Ledger) releaseLocalBG(now time.Time, tokenID, channelID string, depositMicroUSD int64) {
+	if tokenID != "" {
+		sc := l.getOrCreateScope(scopeKey("token", tokenID), now)
+		sc.releaseAndSettle(now, depositMicroUSD, 0, true, true)
+	}
+	if channelID != "" {
+		sc := l.getOrCreateScope(scopeKey("channel", channelID), now)
+		sc.releaseAndSettle(now, depositMicroUSD, 0, true, true)
+	}
+}
+
+func (l *Ledger) releaseRedisBG(now time.Time, tokenID, channelID string, depositMicroUSD int64) {
+	if l.redisGate == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if tokenID != "" {
+		_, _, _, _ = l.redisGate.ReleaseAndSettle(ctx, scopeKey("token", tokenID), now, depositMicroUSD, 0, true, true)
+	}
+	if channelID != "" {
+		_, _, _, _ = l.redisGate.ReleaseAndSettle(ctx, scopeKey("channel", channelID), now, depositMicroUSD, 0, true, true)
+	}
+}
+
+func (l *Ledger) reapExpiredBackgroundDeposits(now time.Time) int {
+	if l == nil || l.db == nil {
+		return 0
+	}
+	evicted := 0
+
+	// 1. Check local bgLeases using nanosecond-precision ExpiresAt.
+	var expiredLocal []*bgDepositState
+	l.bgLeases.Range(func(_, v any) bool {
+		st := v.(*bgDepositState)
+		if !now.Before(st.ExpiresAt) {
+			expiredLocal = append(expiredLocal, st)
+		}
+		return true
+	})
+	for _, st := range expiredLocal {
+		rec, claimedSQL := l.claimBackgroundDepositSQL(st.InteractionID)
+		l.bgLeases.Delete(st.InteractionID)
+		releasedLocal := st.localReleased.CompareAndSwap(false, true)
+		if releasedLocal {
+			l.releaseLocalBG(now, st.TokenID, st.ChannelID, st.DepositMicroUSD)
+		}
+		if claimedSQL {
+			l.releaseRedisBG(now, rec.TokenID, rec.ChannelID, rec.DepositMicroUSD)
+		}
+		if releasedLocal || claimedSQL {
+			evicted++
+		}
+	}
+
+	// 2. Sweep any expired SQL rows not present in local bgLeases (e.g. other/crashed replicas).
+	sqlExpired := l.claimExpiredBackgroundDepositsSQL(now)
+	for _, rec := range sqlExpired {
+		releasedLocal := false
+		if raw, ok := l.bgLeases.LoadAndDelete(rec.InteractionID); ok {
+			st := raw.(*bgDepositState)
+			releasedLocal = st.localReleased.CompareAndSwap(false, true)
+		}
+		if releasedLocal {
+			l.releaseLocalBG(now, rec.TokenID, rec.ChannelID, rec.DepositMicroUSD)
+		}
+		l.releaseRedisBG(now, rec.TokenID, rec.ChannelID, rec.DepositMicroUSD)
+		evicted++
+	}
+
+	return evicted
 }
 
 // RecordIncrementalSpend settles already-elapsed consumption (e.g., 15-second Live WS pulse)
@@ -725,17 +1037,23 @@ func isOverBudget(daily, monthly, total int64, b config.BudgetConfig) bool {
 func (l *Ledger) settleInternal(
 	tokenID, channelID string,
 	releaseDeposit int64,
-	isBG, releaseSlot bool,
+	isBG, releaseLocal, releaseSlot bool,
 	tokenBudget, channelBudget config.BudgetConfig,
 	entry UsageLogEntry,
 ) {
-	now := time.Now().UTC()
+	now := l.now()
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = now
 	}
+	localDep := releaseDeposit
+	localSlot := releaseSlot
+	if !releaseLocal {
+		localDep = 0
+		localSlot = false
+	}
 	if tokenID != "" {
 		sc := l.getOrCreateScope(scopeKey("token", tokenID), now)
-		d, m, tot, dk, mk := sc.releaseAndSettle(now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot)
+		d, m, tot, dk, mk := sc.releaseAndSettle(now, localDep, entry.CostMicroUSD, isBG, localSlot)
 		if l.redisGate != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			if rd, rm, rt, err := l.redisGate.ReleaseAndSettle(ctx, scopeKey("token", tokenID), now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot); err == nil {
@@ -748,7 +1066,7 @@ func (l *Ledger) settleInternal(
 	}
 	if channelID != "" {
 		sc := l.getOrCreateScope(scopeKey("channel", channelID), now)
-		d, m, tot, dk, mk := sc.releaseAndSettle(now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot)
+		d, m, tot, dk, mk := sc.releaseAndSettle(now, localDep, entry.CostMicroUSD, isBG, localSlot)
 		if l.redisGate != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			if rd, rm, rt, err := l.redisGate.ReleaseAndSettle(ctx, scopeKey("channel", channelID), now, releaseDeposit, entry.CostMicroUSD, isBG, releaseSlot); err == nil {
@@ -876,7 +1194,8 @@ func (l *Ledger) sendWebhook(wh config.WebhookTarget, scopeType, scopeID, period
 
 // SnapshotStats returns live spend, deposit, and concurrency stats for all tracked scopes.
 func (l *Ledger) SnapshotStats() []ScopeStats {
-	now := time.Now().UTC()
+	now := l.now()
+	l.reapExpiredBackgroundDeposits(now)
 	l.mu.RLock()
 	keys := make([]string, 0, len(l.scopes))
 	vals := make([]*scopeCounters, 0, len(l.scopes))

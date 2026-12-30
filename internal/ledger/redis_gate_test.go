@@ -334,3 +334,128 @@ func TestRedisGateSnapshotStatsCrossReplicaAndFallback(t *testing.T) {
 		t.Fatalf("unexpected fallback counters for token:tok-alpha: %+v", st)
 	}
 }
+
+func TestRedisGateReaperAndCrossReplicaBackgroundSettlement(t *testing.T) {
+	mr := miniredis.RunT(t)
+	redisURL := "redis://" + mr.Addr() + "/0"
+	dbPath := t.TempDir() + "/shared.db"
+
+	l1, err := OpenWithStorage(context.Background(), dbPath, config.StorageConfig{
+		Driver:           "sqlite",
+		RedisURL:         redisURL,
+		RedisKeyPrefix:   "bgtest:",
+		RedisLeaseTTLSec: 120,
+	})
+	if err != nil {
+		t.Fatalf("open replica 1: %v", err)
+	}
+	defer l1.Close()
+
+	l2, err := OpenWithStorage(context.Background(), dbPath, config.StorageConfig{
+		Driver:           "sqlite",
+		RedisURL:         redisURL,
+		RedisKeyPrefix:   "bgtest:",
+		RedisLeaseTTLSec: 120,
+	})
+	if err != nil {
+		t.Fatalf("open replica 2: %v", err)
+	}
+	defer l2.Close()
+
+	budget := config.BudgetConfig{
+		DailyUSD:         10.00,
+		MaxBGConcurrency: 1,
+	}
+	dep := catalog.USDToMicro(2.00)
+
+	// 1. Expired background hold on replica 1 must be evicted by the runtime reaper,
+	//    releasing matching RedisGate inflight deposit and bg_conc keys.
+	l1.startReaper(10 * time.Millisecond)
+	lsExp, err := l1.Reserve("tok-reap", "ch-reap", dep, true, budget, budget)
+	if err != nil {
+		t.Fatalf("reserve bg for reaper: %v", err)
+	}
+	if err := lsExp.KeepForBackgroundJob("bg-redis-exp-1", 30*time.Millisecond); err != nil {
+		t.Fatalf("keep bg for reaper: %v", err)
+	}
+
+	tokDepKey := "bgtest:inflight:deposit:token:tok-reap"
+	tokBGKey := "bgtest:inflight:bg_conc:token:tok-reap"
+	chDepKey := "bgtest:inflight:deposit:channel:ch-reap"
+	chBGKey := "bgtest:inflight:bg_conc:channel:ch-reap"
+
+	for _, k := range []string{tokDepKey, tokBGKey, chDepKey, chBGKey} {
+		if !mr.Exists(k) {
+			t.Fatalf("expected redis key %s to exist while bg job is active", k)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !mr.Exists(tokDepKey) && !mr.Exists(tokBGKey) && !mr.Exists(chDepKey) && !mr.Exists(chBGKey) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, k := range []string{tokDepKey, tokBGKey, chDepKey, chBGKey} {
+		if mr.Exists(k) {
+			t.Fatalf("expected reaper to clear expired redis key %s", k)
+		}
+	}
+
+	// 2. Cross-replica fallback completion on replica 2 must release RedisGate counters
+	//    and record actual spend once even though replica 2 has no local bgLeases entry.
+	lsCross, err := l1.Reserve("tok-cross", "ch-cross", dep, true, budget, budget)
+	if err != nil {
+		t.Fatalf("reserve bg for cross-replica: %v", err)
+	}
+	if err := lsCross.KeepForBackgroundJob("bg-redis-cross-1", time.Hour); err != nil {
+		t.Fatalf("keep bg for cross-replica: %v", err)
+	}
+
+	if _, ok := l2.bgLeases.Load("bg-redis-cross-1"); ok {
+		t.Fatalf("replica 2 should not have bg-redis-cross-1 in local bgLeases")
+	}
+
+	ok := l2.CompleteBackgroundJob("bg-redis-cross-1", UsageLogEntry{
+		RequestID:     "req-cross-redis",
+		BackendFamily: "vertex",
+		Model:         "deep-research-preview-04-2026",
+		CostMicroUSD:  catalog.USDToMicro(1.10),
+		StatusCode:    200,
+	})
+	if !ok {
+		t.Fatalf("expected replica 2 CompleteBackgroundJob to succeed via SQL fallback")
+	}
+	if l1.CompleteBackgroundJob("bg-redis-cross-1", UsageLogEntry{CostMicroUSD: catalog.USDToMicro(1.10)}) {
+		t.Fatalf("expected duplicate CompleteBackgroundJob on replica 1 to return false")
+	}
+
+	for _, k := range []string{
+		"bgtest:inflight:deposit:token:tok-cross",
+		"bgtest:inflight:bg_conc:token:tok-cross",
+		"bgtest:inflight:deposit:channel:ch-cross",
+		"bgtest:inflight:bg_conc:channel:ch-cross",
+	} {
+		if mr.Exists(k) {
+			t.Fatalf("expected cross-replica completion to clear redis key %s", k)
+		}
+	}
+
+	stats := l2.SnapshotStats()
+	foundTok := false
+	for _, st := range stats {
+		if st.ScopeType == "token" && st.ScopeID == "tok-cross" {
+			foundTok = true
+			if st.InflightDepositUSD != 0 || st.InflightBGConcurrency != 0 {
+				t.Fatalf("expected zero inflight bg holds after cross-replica completion, got %+v", st)
+			}
+			if math.Abs(st.DailySpentUSD-1.10) > 1e-6 {
+				t.Fatalf("expected daily spend $1.10, got %+v", st)
+			}
+		}
+	}
+	if !foundTok {
+		t.Fatalf("expected token:tok-cross in SnapshotStats, got %+v", stats)
+	}
+}

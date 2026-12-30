@@ -45,16 +45,16 @@ type Options struct {
 
 // Server owns all GemMux subsystems and HTTP lifecycle.
 type Server struct {
-	cfgMgr     *config.Manager
-	ledger     *ledger.Ledger
-	filesDB    *sql.DB // Optional node-local SQLite handle when ledger runs on PostgreSQL
-	affinity   *affinity.Store
-	files      *files.Manager
-	wasm       *wasmhost.Manager
-	telemetry  *telemetry.Provider
-	stopBgCh   chan struct{}
-	httpSrv    *http.Server
-	addr       string
+	cfgMgr    *config.Manager
+	ledger    *ledger.Ledger
+	filesDB   *sql.DB // Optional node-local SQLite handle when ledger runs on PostgreSQL
+	affinity  *affinity.Store
+	files     *files.Manager
+	wasm      *wasmhost.Manager
+	telemetry *telemetry.Provider
+	stopBgCh  chan struct{}
+	httpSrv   *http.Server
+	addr      string
 }
 
 // New initializes every GemMux subsystem (config, SQLite ledger, affinity,
@@ -80,6 +80,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		_ = cfgMgr.Close()
 		return nil, fmt.Errorf("open ledger (%s): %w", cfg.Storage.Driver, err)
 	}
+	led.SetBudgetResolver(ledger.BudgetResolverFromConfig(cfgMgr.Get))
 
 	aff, err := affinity.NewWithDialect(led.DB(), led.Dialect(), 65536)
 	if err != nil {
