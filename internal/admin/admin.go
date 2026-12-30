@@ -190,17 +190,58 @@ func (h *Handler) handleDesktopInject(w http.ResponseWriter, r *http.Request) {
 		ToolID  string `json:"tool_id"`
 		BaseURL string `json:"base_url"`
 		APIKey  string `json:"api_key"`
+		TokenID string `json:"token_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	st, err := h.injector.Inject(req.ToolID, req.BaseURL, req.APIKey)
+	apiKey, err := h.resolveInjectAPIKey(req.TokenID, req.APIKey)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := h.injector.Inject(req.ToolID, req.BaseURL, apiKey)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *Handler) resolveInjectAPIKey(tokenID, rawAPIKey string) (string, error) {
+	cfg := h.cfgMgr.Get()
+	if id := strings.TrimSpace(tokenID); id != "" {
+		for _, tok := range cfg.Tokens {
+			if tok.ID == id {
+				if !tok.Enabled {
+					return "", &injectResolveError{msg: "client token is disabled"}
+				}
+				if strings.TrimSpace(tok.Key) == "" {
+					return "", &injectResolveError{msg: "client token has empty key"}
+				}
+				return tok.Key, nil
+			}
+		}
+		return "", &injectResolveError{msg: "client token not found"}
+	}
+	if key := strings.TrimSpace(rawAPIKey); key != "" && key != RedactedSecret {
+		return key, nil
+	}
+	for _, tok := range cfg.Tokens {
+		if tok.Enabled && strings.TrimSpace(tok.Key) != "" {
+			return tok.Key, nil
+		}
+	}
+	return "", &injectResolveError{msg: "no enabled client token available"}
+}
+
+type injectResolveError struct {
+	msg string
+}
+
+func (e *injectResolveError) Error() string {
+	return e.msg
 }
 
 func (h *Handler) handleDesktopRestore(w http.ResponseWriter, r *http.Request) {
@@ -291,21 +332,26 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, h.cfgMgr.Get())
+	redacted, err := redactConfig(h.cfgMgr.Get())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, redacted)
 }
 
 func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	var incoming config.Config
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&incoming); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	err := h.cfgMgr.Update(func(c *config.Config) error {
-		// Preserve admin_secret if omitted by UI payload.
-		if strings.TrimSpace(incoming.Server.AdminSecret) == "" {
-			incoming.Server.AdminSecret = c.Server.AdminSecret
+	err = h.cfgMgr.Update(func(c *config.Config) error {
+		merged, mergeErr := mergeConfigJSON(c, rawBody)
+		if mergeErr != nil {
+			return mergeErr
 		}
-		*c = incoming
+		*c = *merged
 		return nil
 	})
 	if err != nil {
@@ -313,7 +359,12 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.scheduler.ResetDeadKeys()
-	writeJSON(w, http.StatusOK, h.cfgMgr.Get())
+	redacted, err := redactConfig(h.cfgMgr.Get())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, redacted)
 }
 
 func (h *Handler) handleGetYAML(w http.ResponseWriter, _ *http.Request) {
