@@ -34,6 +34,7 @@ import (
 	"github.com/gemmux/gemmux/internal/telemetry"
 	"github.com/gemmux/gemmux/internal/translator"
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
+	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	"github.com/gemmux/gemmux/pkg/plugin"
 	sdklive "github.com/gemmux/gemmux-sdk/live"
@@ -904,9 +905,10 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 		resp, targetURL, doErr := g.doUpstream(r.Context(), cand, upstreamModel, r.Method, p.upstreamPath, p.rawQuery, r.Header, candBody, p.isOpenAICloud, reqID)
 		if doErr != nil {
 			lease.Release()
-			g.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(doErr.Error()))
+			safeErr := proxy.SanitizeError(doErr)
+			g.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(safeErr))
 			lastStatus = http.StatusBadGateway
-			lastBody = []byte(doErr.Error())
+			lastBody = []byte(safeErr)
 			lastErr = doErr
 			continue
 		}
@@ -961,7 +963,7 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 		lastStatus = http.StatusBadGateway
 	}
 	if len(lastBody) == 0 && lastErr != nil {
-		lastBody = []byte(lastErr.Error())
+		lastBody = []byte(proxy.SanitizeError(lastErr))
 	}
 	ct, outErr := vertexnorm.NormalizeErrorEnvelope(p.clientProto, lastStatus, lastBody)
 	w.Header().Set("Content-Type", ct)

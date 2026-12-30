@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -370,5 +372,83 @@ func TestGatewayModelGetCountTokensDecisionsUnlistedAndPinnedUpstream(t *testing
 	}
 	if !foundPrioritySpend {
 		t.Fatalf("expected priority 1.8x billing (~$0.198) settled on ais-day0, stats=%+v", led.SnapshotStats())
+	}
+}
+
+func TestGatewaySanitizesVertexExpressAndProxyErrors(t *testing.T) {
+	// Bind and immediately close a local listener to get a deterministically unreachable proxy port.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	gw, _, cfgMgr := setupTestGateway(t, "http://127.0.0.1:1")
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Upstreams.AIStudio = nil
+		c.Upstreams.Vertex = []config.VertexChannel{
+			{
+				ID:            "vtx-express",
+				Name:          "Vertex Express Test",
+				Enabled:       true,
+				Priority:      0,
+				Weight:        1,
+				AuthType:      "express",
+				ExpressAPIKey: "AIzaSySecretExpressKey999",
+				ProxyURL:      "http://proxyuser:proxypass@" + closedAddr,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", bytes.NewReader([]byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)))
+	req.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, forbidden := range []string{"AIzaSySecretExpressKey999", "key=", "proxyuser", "proxypass"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("gateway 502 response leaked %q: %s", forbidden, body)
+		}
+	}
+	var env map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("expected valid normalized JSON error envelope, got %v: %s", err, body)
+	}
+	if !strings.Contains(body, "aiplatform.googleapis.com") {
+		t.Fatalf("expected non-sensitive upstream host diagnostic preserved, got: %s", body)
+	}
+
+	// Malformed proxy_url with embedded credentials must also be redacted on HTTP 502.
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Upstreams.Vertex[0].ID = "vtx-express-badproxy"
+		c.Upstreams.Vertex[0].ProxyURL = "http://baduser:badpass@bad host:8080"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	reqBad := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", bytes.NewReader([]byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)))
+	reqBad.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	recBad := httptest.NewRecorder()
+	gw.ServeHTTP(recBad, reqBad)
+
+	if recBad.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for bad proxy_url, got %d: %s", recBad.Code, recBad.Body.String())
+	}
+	badBody := recBad.Body.String()
+	for _, forbidden := range []string{"baduser", "badpass", "AIzaSySecretExpressKey999"} {
+		if strings.Contains(badBody, forbidden) {
+			t.Fatalf("gateway 502 response leaked %q: %s", forbidden, badBody)
+		}
 	}
 }
