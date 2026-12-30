@@ -168,3 +168,74 @@ func TestSchedulerHealthStartsUnverifiedAndTracksProbesAndInvalid(t *testing.T) 
 		}
 	}
 }
+
+func TestSchedulerResetKeyClearsOnlyTarget(t *testing.T) {
+	cfg := &config.Config{
+		Upstreams: config.UpstreamsConfig{
+			AIStudio: []config.AIStudioChannel{
+				{
+					ID:      "ais-pool",
+					Enabled: true,
+					Keys: []config.AIStudioKey{
+						{ID: "k-dead", APIKey: "AIzaSyDeadKey111111", Enabled: true},
+						{ID: "k-rpm", APIKey: "AIzaSyRpmKey222222", Enabled: true},
+						{ID: "k-rpd", APIKey: "AIzaSyRpdKey333333", Enabled: true},
+					},
+				},
+			},
+		},
+	}
+
+	s := New()
+	fixedNow := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	s.nowFunc = func() time.Time { return fixedNow }
+
+	ch := &cfg.Upstreams.AIStudio[0]
+	cDead := Candidate{BackendFamily: "aistudio", ChannelID: ch.ID, KeyID: "k-dead", AIStudioChannel: ch, AIStudioKey: &ch.Keys[0]}
+	cRPM := Candidate{BackendFamily: "aistudio", ChannelID: ch.ID, KeyID: "k-rpm", AIStudioChannel: ch, AIStudioKey: &ch.Keys[1]}
+	cRPD := Candidate{BackendFamily: "aistudio", ChannelID: ch.ID, KeyID: "k-rpd", AIStudioChannel: ch, AIStudioKey: &ch.Keys[2]}
+
+	s.ReportFailure(cDead, http.StatusForbidden, nil, []byte("forbidden"))
+	s.ReportFailure(cRPM, http.StatusTooManyRequests, nil, []byte("rate limit per minute"))
+	s.ReportFailure(cRPD, http.StatusTooManyRequests, nil, []byte("GenerateRequestsPerDayPerProjectPerModel"))
+
+	// Resetting a missing key returns false.
+	if s.ResetKey("aistudio:ais-pool:nonexistent") {
+		t.Fatalf("expected ResetKey to return false for unknown key")
+	}
+
+	// Reset only the RPM-cooled key; dead and rpd_sleep keys must remain untouched.
+	if !s.ResetKey(cRPM.UniqueKey()) {
+		t.Fatalf("expected ResetKey to return true for %s", cRPM.UniqueKey())
+	}
+
+	snap := s.HealthSnapshot(cfg)
+	byKey := make(map[string]KeyHealthStatus, len(snap))
+	for _, st := range snap {
+		byKey[st.UniqueKey] = st
+	}
+	if byKey[cRPM.UniqueKey()].State != "unverified" || byKey[cRPM.UniqueKey()].ErrorStreak != 0 {
+		t.Fatalf("expected k-rpm reset to unverified with 0 streak, got %+v", byKey[cRPM.UniqueKey()])
+	}
+	if byKey[cDead.UniqueKey()].State != "dead" || byKey[cDead.UniqueKey()].ErrorStreak != 1 {
+		t.Fatalf("expected k-dead to remain dead, got %+v", byKey[cDead.UniqueKey()])
+	}
+	if byKey[cRPD.UniqueKey()].State != "rpd_sleep" || byKey[cRPD.UniqueKey()].ErrorStreak != 1 {
+		t.Fatalf("expected k-rpd to remain rpd_sleep, got %+v", byKey[cRPD.UniqueKey()])
+	}
+
+	// Reset only the dead key; rpd_sleep must still remain untouched.
+	if !s.ResetKey(cDead.UniqueKey()) {
+		t.Fatalf("expected ResetKey to return true for %s", cDead.UniqueKey())
+	}
+	snap = s.HealthSnapshot(cfg)
+	for _, st := range snap {
+		byKey[st.UniqueKey] = st
+	}
+	if byKey[cDead.UniqueKey()].State != "unverified" {
+		t.Fatalf("expected k-dead reset to unverified, got %+v", byKey[cDead.UniqueKey()])
+	}
+	if byKey[cRPD.UniqueKey()].State != "rpd_sleep" {
+		t.Fatalf("expected k-rpd still rpd_sleep, got %+v", byKey[cRPD.UniqueKey()])
+	}
+}
