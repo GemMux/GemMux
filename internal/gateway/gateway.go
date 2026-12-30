@@ -22,6 +22,8 @@ import (
 
 	"github.com/google/uuid"
 
+	sdklive "github.com/gemmux/gemmux-sdk/live"
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 	"github.com/gemmux/gemmux/internal/affinity"
 	"github.com/gemmux/gemmux/internal/audio"
 	"github.com/gemmux/gemmux/internal/catalog"
@@ -37,8 +39,6 @@ import (
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	"github.com/gemmux/gemmux/pkg/plugin"
-	sdklive "github.com/gemmux/gemmux-sdk/live"
-	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 var bodyBufPool = sync.Pool{
@@ -89,6 +89,9 @@ func New(d Deps) *Gateway {
 	}
 	if d.Translator == nil {
 		d.Translator = translator.NewDefaultEngine(affinityIDResolver{store: d.Affinity}, nil)
+	}
+	if d.Ledger != nil && d.Config != nil {
+		d.Ledger.SetBudgetResolver(ledger.BudgetResolverFromConfig(d.Config.Get))
 	}
 	return &Gateway{
 		cfgMgr:     d.Config,
@@ -562,18 +565,18 @@ func (g *Gateway) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Req
 
 	if !needLocalTranslate {
 		g.dispatch(w, r, dispatchPlan{
-			cfg:                cfg,
-			tok:                tok,
-			clientProto:        vertexnorm.ProtocolOpenAI,
-			upstreamProto:      vertexnorm.ProtocolOpenAI,
-			resolved:           resolved,
-			upstreamPath:       "/v1beta/openai/chat/completions",
-			rawQuery:           r.URL.RawQuery,
-			rawBody:            rawBody,
-			isStream:           isStream,
-			isOpenAICloud:      true,
-			modelInBody:        true,
-			backfillRespModel:  resolved.RequestedID != resolved.UpstreamModel,
+			cfg:               cfg,
+			tok:               tok,
+			clientProto:       vertexnorm.ProtocolOpenAI,
+			upstreamProto:     vertexnorm.ProtocolOpenAI,
+			resolved:          resolved,
+			upstreamPath:      "/v1beta/openai/chat/completions",
+			rawQuery:          r.URL.RawQuery,
+			rawBody:           rawBody,
+			isStream:          isStream,
+			isOpenAICloud:     true,
+			modelInBody:       true,
+			backfillRespModel: resolved.RequestedID != resolved.UpstreamModel,
 		})
 		return
 	}
@@ -899,6 +902,7 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 				lastErr = err
 				continue
 			}
+			defer lease.Release()
 		}
 
 		// Execute upstream HTTP request.
@@ -1014,6 +1018,7 @@ func (g *Gateway) handleSuccessResponse(
 	startTime time.Time,
 ) {
 	defer resp.Body.Close()
+	defer lease.Release()
 
 	ct := resp.Header.Get("Content-Type")
 	isSSE := p.isStream || strings.Contains(strings.ToLower(ct), "text/event-stream")
@@ -1036,6 +1041,7 @@ func (g *Gateway) handleSuccessResponse(
 
 	// Record stateful resource affinity if this created a new interaction/voice/agent/batch/cache/env.
 	createdID := extractCreatedResourceID(respBytes, p.recordResourceKind)
+	bgKept := false
 	if p.recordResourceKind != "" && createdID != "" {
 		ttl := affinity.PaidTierRetention
 		if cand.IsFreeTier {
@@ -1055,7 +1061,9 @@ func (g *Gateway) handleSuccessResponse(
 		if p.isBackground {
 			// Synchronous WAL persist + keep deposit held until terminal status!
 			_ = g.affinity.PutSync(rec)
-			_ = lease.KeepForBackgroundJob(createdID, 2*time.Hour)
+			if keepErr := lease.KeepForBackgroundJob(createdID, 2*time.Hour); keepErr == nil {
+				bgKept = true
+			}
 		} else {
 			g.affinity.Put(rec)
 		}
@@ -1108,7 +1116,9 @@ func (g *Gateway) handleSuccessResponse(
 	_, _ = w.Write(outBytes)
 
 	// Settle lease (no-op if promoted to background job or skipDeposit).
-	if !p.isBackground && !p.skipDeposit {
+	// For 2xx background responses lacking a createdID (or where KeepForBackgroundJob failed),
+	// bgKept remains false so actual usage is settled and the hold is freed immediately.
+	if !bgKept && !p.skipDeposit {
 		entry := ledger.UsageLogEntry{
 			RequestID:        reqID,
 			TokenID:          p.tok.ID,
