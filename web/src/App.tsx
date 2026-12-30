@@ -216,8 +216,38 @@ interface GemMuxConfig {
   tokens: ClientToken[]
 }
 
+const ADMIN_SECRET_STORAGE_KEY = 'gemmux_admin_secret'
+const REDACTED_SENTINEL = '__REDACTED__'
+
+function isRedactedSecret(val?: string): boolean {
+  const trimmed = (val || '').trim()
+  return !trimmed || trimmed === REDACTED_SENTINEL
+}
+
+function sanitizeProxyURL(raw?: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    parsed.username = ''
+    parsed.password = ''
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString().replace(/\/$/, parsed.pathname === '/' && !trimmed.endsWith('/') ? '' : '/')
+  } catch {
+    const schemeIdx = trimmed.indexOf('://')
+    if (schemeIdx > 0) {
+      return `${trimmed.slice(0, schemeIdx + 3)}<redacted>`
+    }
+    return '<redacted>'
+  }
+}
+
 export default function App() {
-  const [secret, setSecret] = useState<string>(() => localStorage.getItem('gemmux_admin_secret') || '')
+  const [secret, setSecret] = useState<string>(() => {
+    localStorage.removeItem(ADMIN_SECRET_STORAGE_KEY)
+    return sessionStorage.getItem(ADMIN_SECRET_STORAGE_KEY) || ''
+  })
   const [secretInput, setSecretInput] = useState<string>(secret)
   const [authed, setAuthed] = useState<boolean>(false)
   const [authError, setAuthError] = useState<string>('')
@@ -238,6 +268,7 @@ export default function App() {
   const [syncingPricing, setSyncingPricing] = useState<boolean>(false)
   const [desktopClients, setDesktopClients] = useState<DesktopClient[]>([])
   const [yamlText, setYamlText] = useState<string>('')
+  const [yamlLoading, setYamlLoading] = useState<boolean>(false)
   const [statusMsg, setStatusMsg] = useState<string>('')
   const [loading, setLoading] = useState<boolean>(false)
 
@@ -250,7 +281,29 @@ export default function App() {
   const [newModelUpstream, setNewModelUpstream] = useState('')
   const [newTokenName, setNewTokenName] = useState('')
   const [newTokenDailyUSD, setNewTokenDailyUSD] = useState('10')
+  const [newlyCreatedToken, setNewlyCreatedToken] = useState<ClientToken | null>(null)
   const [copied, setCopied] = useState<string>('')
+
+  const clearSession = useCallback(() => {
+    sessionStorage.removeItem(ADMIN_SECRET_STORAGE_KEY)
+    localStorage.removeItem(ADMIN_SECRET_STORAGE_KEY)
+    setAuthed(false)
+    setSecret('')
+    setSecretInput('')
+    setCfg(null)
+    setYamlText('')
+    setDashboard(null)
+    setPricing([])
+    setUsage([])
+    setLiveSessions([])
+    setFilesStatus(null)
+    setWasmPlugins([])
+    setRegistryPlugins([])
+    setDesktopClients([])
+    setFetchedModels([])
+    setNewlyCreatedToken(null)
+    setStatusMsg('')
+  }, [])
 
   const apiFetch = useCallback(
     async (path: string, init?: RequestInit, overrideSecret?: string) => {
@@ -259,7 +312,7 @@ export default function App() {
       if (s) headers.set('X-Admin-Secret', s)
       const res = await fetch(path, { ...init, headers })
       if (res.status === 401) {
-        setAuthed(false)
+        clearSession()
         throw new Error('Admin secret rejected (401)')
       }
       if (!res.ok) {
@@ -268,19 +321,18 @@ export default function App() {
       }
       return res
     },
-    [secret],
+    [secret, clearSession],
   )
 
   const refreshAll = useCallback(
     async (overrideSecret?: string) => {
       setLoading(true)
       try {
-        const [dRes, cRes, pRes, uRes, yRes, lRes, fRes, wRes, cliRes] = await Promise.all([
+        const [dRes, cRes, pRes, uRes, lRes, fRes, wRes, cliRes] = await Promise.all([
           apiFetch('/api/admin/v1/dashboard', undefined, overrideSecret),
           apiFetch('/api/admin/v1/config', undefined, overrideSecret),
           apiFetch('/api/admin/v1/pricing', undefined, overrideSecret),
           apiFetch('/api/admin/v1/usage?limit=50', undefined, overrideSecret),
-          apiFetch('/api/admin/v1/config/yaml', undefined, overrideSecret),
           apiFetch('/api/admin/v1/live', undefined, overrideSecret),
           apiFetch('/api/admin/v1/files', undefined, overrideSecret),
           apiFetch('/api/admin/v1/plugins', undefined, overrideSecret),
@@ -291,12 +343,11 @@ export default function App() {
         const pJson = await pRes.json()
         setPricing(pJson.pricing || [])
         if (pJson.sync_status) setPricingSyncStatus(pJson.sync_status)
-        if (typeof pJson.price_sync_url === 'string' && !pricingSyncURL) {
-          setPricingSyncURL(pJson.price_sync_url)
+        if (typeof pJson.price_sync_url === 'string') {
+          setPricingSyncURL((prev) => prev || pJson.price_sync_url)
         }
         const uJson = await uRes.json()
         setUsage(uJson.logs || [])
-        setYamlText(await yRes.text())
         const lJson = await lRes.json()
         setLiveSessions(lJson.sessions || [])
         setFilesStatus(await fRes.json())
@@ -315,15 +366,35 @@ export default function App() {
     [apiFetch],
   )
 
+  const loadYAML = useCallback(async () => {
+    setYamlLoading(true)
+    try {
+      const res = await apiFetch('/api/admin/v1/config/yaml')
+      setYamlText(await res.text())
+    } catch (err) {
+      setStatusMsg(`Failed to load config.yaml: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setYamlLoading(false)
+    }
+  }, [apiFetch])
+
   useEffect(() => {
     if (secret) {
       void refreshAll(secret)
     }
   }, [secret, refreshAll])
 
+  useEffect(() => {
+    if (authed && tab === 'yaml') {
+      void loadYAML()
+    } else if (tab !== 'yaml') {
+      setYamlText('')
+    }
+  }, [authed, tab, loadYAML])
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
-    localStorage.setItem('gemmux_admin_secret', secretInput)
+    sessionStorage.setItem(ADMIN_SECRET_STORAGE_KEY, secretInput)
     setSecret(secretInput)
     await refreshAll(secretInput)
   }
@@ -391,7 +462,7 @@ export default function App() {
   const createToken = async (e: React.FormEvent) => {
     e.preventDefault()
     try {
-      await apiFetch('/api/admin/v1/tokens', {
+      const res = await apiFetch('/api/admin/v1/tokens', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -399,8 +470,10 @@ export default function App() {
           budget: { daily_usd: parseFloat(newTokenDailyUSD) || 0, max_concurrency: 10, max_bg_concurrency: 2 },
         }),
       })
+      const created: ClientToken = await res.json()
+      setNewlyCreatedToken(created)
       setNewTokenName('')
-      setStatusMsg('Issued new downstream API token')
+      setStatusMsg('Issued new downstream API token (copy now — shown once)')
       await refreshAll()
     } catch (err) {
       setStatusMsg(`Error: ${err instanceof Error ? err.message : String(err)}`)
@@ -512,12 +585,16 @@ export default function App() {
   }
 
   const injectClientTool = async (toolID: string) => {
-    const firstKey = cfg?.tokens.find((t) => t.enabled)?.key || 'gm-sk-local-dev'
+    const firstTokenID = cfg?.tokens.find((t) => t.enabled)?.id
     try {
       await apiFetch('/api/admin/v1/desktop/inject', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tool_id: toolID, base_url: window.location.origin, api_key: firstKey }),
+        body: JSON.stringify({
+          tool_id: toolID,
+          base_url: window.location.origin,
+          ...(firstTokenID ? { token_id: firstTokenID } : {}),
+        }),
       })
       setStatusMsg(`Injected GemMux config into ${toolID} (backup saved)`)
       await refreshAll()
@@ -549,6 +626,7 @@ export default function App() {
       })
       setStatusMsg('Saved & hot-reloaded config.yaml')
       await refreshAll()
+      await loadYAML()
     } catch (err) {
       setStatusMsg(`YAML validation error: ${err instanceof Error ? err.message : String(err)}`)
     }
@@ -637,10 +715,7 @@ export default function App() {
             Refresh
           </button>
           <button
-            onClick={() => {
-              localStorage.removeItem('gemmux_admin_secret')
-              setAuthed(false)
-            }}
+            onClick={clearSession}
             className="border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-600 hover:text-slate-900 hover:border-slate-900 cursor-pointer"
           >
             Sign Out
@@ -942,7 +1017,7 @@ export default function App() {
                       </div>
                       <div className="font-mono text-xs text-slate-600 mt-1">
                         Base URL: {ch.base_url || 'https://generativelanguage.googleapis.com'} · Proxy:{' '}
-                        {ch.proxy_url || 'direct'} · Keys: {ch.keys.length}
+                        {sanitizeProxyURL(ch.proxy_url) || 'direct'} · Keys: {ch.keys.length}
                       </div>
                     </div>
                     <button
@@ -982,7 +1057,7 @@ export default function App() {
                         </div>
                         <div className="font-mono text-xs text-slate-600 mt-1">
                           Project: {ch.project_id} · Location: {ch.default_location || 'global'} · Auth: {ch.auth_type}{' '}
-                          · Proxy: {ch.proxy_url || 'direct'}
+                          · Proxy: {sanitizeProxyURL(ch.proxy_url) || 'direct'}
                         </div>
                         {ch.budget && (
                           <div className="font-mono text-xs text-blue-800 mt-1">
@@ -1200,6 +1275,44 @@ export default function App() {
               </button>
             </form>
 
+            {newlyCreatedToken && (
+              <div className="border-l-4 border-teal-600 bg-teal-50/60 p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-sm text-teal-900">
+                    New Client Token Issued ({newlyCreatedToken.name || newlyCreatedToken.id}) — Copy Now
+                  </div>
+                  <button
+                    onClick={() => setNewlyCreatedToken(null)}
+                    className="text-xs font-mono text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+                <p className="text-xs text-slate-700">
+                  This plaintext key is shown once. Subsequent refreshes will display a masked value only.
+                </p>
+                <div className="flex items-center gap-2">
+                  <code className="font-mono bg-white border border-slate-300 px-2.5 py-1.5 text-xs select-all">
+                    {newlyCreatedToken.key}
+                  </code>
+                  <button
+                    onClick={() => copyText(newlyCreatedToken.key)}
+                    className="inline-flex items-center gap-1 border border-slate-900 bg-white px-2.5 py-1.5 font-mono text-xs hover:bg-slate-900 hover:text-white cursor-pointer"
+                  >
+                    {copied === newlyCreatedToken.key ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" /> Copy Key
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="overflow-x-auto border-t-2 border-b-2 border-slate-900">
               <table className="w-full text-sm">
                 <thead>
@@ -1211,32 +1324,50 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {cfg.tokens.map((t) => (
-                    <tr key={t.id} className="border-b border-slate-200 last:border-0 font-mono text-xs">
-                      <td className="py-2.5 pr-4 font-semibold">{t.name || t.id}</td>
-                      <td className="py-2.5 pr-4">
-                        <span className="mr-2">{t.key}</span>
-                        <button
-                          onClick={() => copyText(t.key)}
-                          className="text-blue-700 hover:text-slate-900 cursor-pointer align-middle"
-                          title="Copy key"
-                        >
-                          {copied === t.key ? <Check className="w-3.5 h-3.5 inline" /> : <Copy className="w-3.5 h-3.5 inline" />}
-                        </button>
-                      </td>
-                      <td className="py-2.5 pr-4">
-                        {t.budget?.daily_usd ? `$${t.budget.daily_usd.toFixed(2)} / day` : 'Unlimited'}
-                      </td>
-                      <td className="py-2.5 text-right">
-                        <button
-                          onClick={() => void deleteToken(t.id)}
-                          className="text-red-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" /> Revoke
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {cfg.tokens.map((t) => {
+                    const redacted = isRedactedSecret(t.key)
+                    return (
+                      <tr key={t.id} className="border-b border-slate-200 last:border-0 font-mono text-xs">
+                        <td className="py-2.5 pr-4 font-semibold">{t.name || t.id}</td>
+                        <td className="py-2.5 pr-4">
+                          {redacted ? (
+                            <span
+                              className="text-slate-500"
+                              title="Token keys are masked after creation and cannot be copied"
+                            >
+                              •••••••• (redacted)
+                            </span>
+                          ) : (
+                            <>
+                              <span className="mr-2">{t.key}</span>
+                              <button
+                                onClick={() => copyText(t.key)}
+                                className="text-blue-700 hover:text-slate-900 cursor-pointer align-middle"
+                                title="Copy key"
+                              >
+                                {copied === t.key ? (
+                                  <Check className="w-3.5 h-3.5 inline" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5 inline" />
+                                )}
+                              </button>
+                            </>
+                          )}
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          {t.budget?.daily_usd ? `$${t.budget.daily_usd.toFixed(2)} / day` : 'Unlimited'}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            onClick={() => void deleteToken(t.id)}
+                            className="text-red-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Revoke
+                          </button>
+                        </td>
+                      </tr>
+                    )
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1455,23 +1586,38 @@ export default function App() {
 
         {tab === 'yaml' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="border-l-4 border-amber-600 bg-amber-50/70 p-4 flex items-start gap-3">
+              <ShieldAlert className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
+              <div className="text-xs text-amber-950 space-y-1">
+                <div className="font-semibold">Raw Configuration Warning</div>
+                <p>
+                  This view loads the raw <code className="font-mono">config.yaml</code> from disk, which may contain
+                  inline credentials or <code className="font-mono">${'{ENV_VAR}'}</code> /{' '}
+                  <code className="font-mono">file://</code> secret references. Saving overwrites{' '}
+                  <code className="font-mono">config.yaml</code> atomically after validation.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-4">
               <p className="text-sm text-slate-600">
                 Single source of truth. Saving atomically validates and writes{' '}
                 <code className="font-mono">config.yaml</code> (also watched via <code className="font-mono">fsnotify</code>).
               </p>
               <button
                 onClick={() => void saveYAML()}
-                className="bg-slate-900 text-white px-4 py-2 text-xs font-mono hover:bg-blue-700 cursor-pointer"
+                disabled={yamlLoading}
+                className="bg-slate-900 text-white px-4 py-2 text-xs font-mono hover:bg-blue-700 cursor-pointer disabled:opacity-50"
               >
-                Validate & Save config.yaml
+                {yamlLoading ? 'Loading config.yaml…' : 'Validate & Save config.yaml'}
               </button>
             </div>
             <textarea
               value={yamlText}
               onChange={(e) => setYamlText(e.target.value)}
               spellCheck={false}
-              className="w-full h-[540px] border border-slate-300 p-4 font-mono text-xs leading-relaxed focus:border-blue-600 focus:outline-none"
+              disabled={yamlLoading}
+              placeholder={yamlLoading ? 'Loading config.yaml…' : ''}
+              className="w-full h-[540px] border border-slate-300 p-4 font-mono text-xs leading-relaxed focus:border-blue-600 focus:outline-none disabled:bg-slate-50"
             />
           </div>
         )}
