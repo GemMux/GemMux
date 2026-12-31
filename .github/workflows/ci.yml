@@ -18,13 +18,14 @@ jobs:
   web:
     name: Embedded WebUI (Bun + Vite)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - name: Install & Build WebUI
         working-directory: web
         run: |
-          bun install --frozen-lockfile || bun install
+          bun install --frozen-lockfile
           bun run build
       - uses: actions/upload-artifact@v7
         with:
@@ -35,6 +36,7 @@ jobs:
   go:
     name: Go Gateway (Zero-CGO, Race Tests & Contract Suite)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     needs: web
     steps:
       - uses: actions/checkout@v7
@@ -60,6 +62,7 @@ jobs:
   docker:
     name: Docker Multi-Stage Build Check
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
