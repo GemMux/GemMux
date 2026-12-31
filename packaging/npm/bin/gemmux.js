@@ -9,7 +9,12 @@ const crypto = require('node:crypto');
 const { spawnSync, execFileSync } = require('node:child_process');
 
 const pkg = require('../package.json');
-const VERSION = process.env.GEMMUX_VERSION || pkg.version;
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+const VERSION = (process.env.GEMMUX_VERSION || pkg.version || '').trim();
+if (!SEMVER_RE.test(VERSION)) {
+  console.error(`[gemmux] Invalid GEMMUX_VERSION: ${VERSION}`);
+  process.exit(1);
+}
 const REPO = 'GemMux/GemMux';
 
 function platformSpec() {
@@ -29,9 +34,19 @@ function download(url, dest) {
   return new Promise((resolve, reject) => {
     const get = (u, redirects = 0) => {
       if (redirects > 5) return reject(new Error('Too many redirects'));
+      let parsed;
+      try {
+        parsed = new URL(u);
+      } catch {
+        return reject(new Error(`Invalid download URL: ${u}`));
+      }
+      if (parsed.protocol !== 'https:') {
+        return reject(new Error(`Refusing non-HTTPS download URL: ${u}`));
+      }
       https.get(u, { headers: { 'User-Agent': 'gemmux-npx-launcher' } }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          return get(res.headers.location, redirects + 1);
+          const nextURL = new URL(res.headers.location, parsed).toString();
+          return get(nextURL, redirects + 1);
         }
         if (res.statusCode !== 200) {
           return reject(new Error(`Download failed (${res.statusCode}): ${u}`));
@@ -65,10 +80,13 @@ async function ensureBinary() {
 
   // Verify SHA-256 checksum
   const sums = fs.readFileSync(checksumPath, 'utf8');
-  const line = sums.split('\n').find((l) => l.trim().endsWith(spec.archive));
+  const line = sums.split('\n').find((l) => {
+    const parts = l.trim().split(/\s+/);
+    return parts.length === 2 && parts[1] === spec.archive;
+  });
   if (!line) throw new Error(`Checksum missing for ${spec.archive}`);
-  const expectedHash = line.trim().split(/\s+/)[0];
-  const actualHash = crypto.createHash('sha256').update(fs.readFileSync(archivePath)).digest('hex');
+  const expectedHash = line.trim().split(/\s+/)[0].toLowerCase();
+  const actualHash = crypto.createHash('sha256').update(fs.readFileSync(archivePath)).digest('hex').toLowerCase();
   if (actualHash !== expectedHash) {
     fs.unlinkSync(archivePath);
     throw new Error(`SHA-256 mismatch for ${spec.archive}`);
@@ -77,7 +95,12 @@ async function ensureBinary() {
   if (spec.ext === 'tar.gz') {
     execFileSync('tar', ['-xzf', archivePath, '-C', cacheDir, spec.binName]);
   } else {
-    execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -Force '${archivePath}' '${cacheDir}'`]);
+    // Pass paths strictly via environment variables to avoid PowerShell string interpolation injection.
+    execFileSync(
+      'powershell',
+      ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:GEMMUX_ARCHIVE -DestinationPath $env:GEMMUX_DEST -Force'],
+      { env: { ...process.env, GEMMUX_ARCHIVE: archivePath, GEMMUX_DEST: cacheDir } }
+    );
   }
   fs.unlinkSync(archivePath);
   fs.chmodSync(binPath, 0o755);

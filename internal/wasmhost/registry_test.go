@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gemmux/gemmux/internal/config"
 )
@@ -33,7 +34,7 @@ func TestRegistryFetchStrictSHA256InstallToggleUninstall(t *testing.T) {
 	validSHA := hex.EncodeToString(sum[:])
 
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/index.json":
 			idx := RegistryIndex{
@@ -80,6 +81,7 @@ func TestRegistryFetchStrictSHA256InstallToggleUninstall(t *testing.T) {
 		t.Fatalf("wasmhost.New: %v", err)
 	}
 	defer mgr.Close(context.Background())
+	mgr.registryClientFactory = func(time.Duration) *http.Client { return srv.Client() }
 
 	// 1. Fetch registry before install.
 	idx, err := mgr.FetchRegistry(context.Background(), "")

@@ -29,6 +29,7 @@ import (
 	"github.com/gemmux/gemmux/internal/ledger"
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
+	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	sdkaudio "github.com/gemmux/gemmux-sdk/audio"
 	"github.com/gemmux/gemmux-sdk/resumable"
@@ -326,6 +327,7 @@ func (h *Handler) dispatchInteraction(
 		cand, err := h.scheduler.Select(cfg, scheduler.SelectConstraints{
 			UpstreamModel:   resolved.UpstreamModel,
 			AllowedBackends: resolved.Config.Backends,
+			PinChannelID:    strings.TrimSpace(tok.PinnedUpstream),
 			Exclude:         excluded,
 		})
 		if err != nil {
@@ -336,19 +338,19 @@ func (h *Handler) dispatchInteraction(
 		}
 		excluded[cand.UniqueKey()] = true
 
-		// Resolve any >14 MiB gmux_* virtual file URI onto this specific candidate (with singleflight + mimeType backfill!).
+		// Resolve any >14 MiB gmux_* virtual file URI onto this specific candidate (with tenant ownership + singleflight + mimeType backfill!).
 		candBody := reqBody
 		if h.files != nil && vertexnorm.HasVirtualFileURI(candBody) {
 			rewritten, _, rErr := vertexnorm.RewriteVirtualFileURIs(candBody, func(gmuxID string) (vertexnorm.FileResolution, error) {
-				return h.files.ResolveForCandidate(ctx, gmuxID, cand)
+				return h.files.ResolveForTokenCandidateWithModel(ctx, tok.ID, gmuxID, cand, resolved.UpstreamModel)
 			})
 			if rErr != nil {
 				if errors.Is(rErr, files.ErrProjectStorageFull) {
 					lastStatus = http.StatusTooManyRequests
-					lastErr = rErr
+					lastErr = errors.New(proxy.SanitizeError(rErr))
 					continue
 				}
-				return nil, http.StatusBadGateway, rErr
+				return nil, http.StatusBadGateway, errors.New(proxy.SanitizeError(rErr))
 			}
 			candBody = rewritten
 		}
@@ -382,9 +384,10 @@ func (h *Handler) dispatchInteraction(
 		}
 		if err != nil {
 			lease.Release()
-			h.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(err.Error()))
+			safeErr := proxy.SanitizeError(err)
+			h.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(safeErr))
 			lastStatus = http.StatusBadGateway
-			lastErr = err
+			lastErr = errors.New(safeErr)
 			continue
 		}
 

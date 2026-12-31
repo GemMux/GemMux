@@ -346,6 +346,15 @@ func (s *Scheduler) isHealthy(uniqueKey string, now time.Time) bool {
 func (s *Scheduler) ReportSuccess(cand Candidate) {
 	uKey := cand.UniqueKey()
 	fp := cand.CredentialFingerprint()
+
+	// Fast-path RLock check avoids exclusive write-lock contention on steady-state traffic.
+	s.mu.RLock()
+	if cur, ok := s.health[uKey]; ok && cur.state == "healthy" && cur.fingerprint == fp && cur.errorStreak == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	s.health[uKey] = &healthRecord{
 		state:       "healthy",
@@ -529,28 +538,45 @@ func (s *Scheduler) HealthSnapshot(cfg *config.Config) []KeyHealthStatus {
 	now := s.nowFunc()
 	all := s.buildCandidates(cfg, SelectConstraints{})
 
+	// Pre-compute static validation (including os.Stat on Vertex credential files) and
+	// credential fingerprints outside s.mu.RLock so disk I/O never blocks hot-path scheduling.
+	type preparedCand struct {
+		cand          Candidate
+		uKey          string
+		fp            string
+		invalidReason string
+	}
+	prepared := make([]preparedCand, len(all))
+	for i, c := range all {
+		prepared[i] = preparedCand{
+			cand:          c,
+			uKey:          c.UniqueKey(),
+			fp:            c.CredentialFingerprint(),
+			invalidReason: staticInvalidReason(c),
+		}
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	out := make([]KeyHealthStatus, 0, len(all))
-	for _, c := range all {
-		uKey := c.UniqueKey()
-		fp := c.CredentialFingerprint()
+	out := make([]KeyHealthStatus, 0, len(prepared))
+	for _, p := range prepared {
+		c := p.cand
 		st := KeyHealthStatus{
-			UniqueKey:     uKey,
+			UniqueKey:     p.uKey,
 			BackendFamily: c.BackendFamily,
 			ChannelID:     c.ChannelID,
 			KeyID:         c.KeyID,
 			State:         "unverified",
 			Reason:        "Not yet tested",
 		}
-		if reason := staticInvalidReason(c); reason != "" {
+		if p.invalidReason != "" {
 			st.State = "invalid"
-			st.Reason = reason
+			st.Reason = p.invalidReason
 			out = append(out, st)
 			continue
 		}
-		if h, ok := s.health[uKey]; ok && (h.fingerprint == "" || h.fingerprint == fp) {
+		if h, ok := s.health[p.uKey]; ok && (h.fingerprint == "" || h.fingerprint == p.fp) {
 			switch h.state {
 			case "healthy":
 				st.State = "healthy"

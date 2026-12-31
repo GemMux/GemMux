@@ -32,6 +32,7 @@ import (
 	"github.com/gemmux/gemmux/internal/ledger"
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
+	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	"github.com/gemmux/gemmux/pkg/plugin"
 	sdklive "github.com/gemmux/gemmux-sdk/live"
@@ -78,11 +79,15 @@ type Handler struct {
 
 	upgrader websocket.Upgrader
 
-	sessMu   sync.RWMutex
-	sessions map[string]*activeSessionState
+	sessMu            sync.RWMutex
+	sessions          map[string]*activeSessionState
+	webrtcByInteract  map[string]string // interactionID -> sessionID (dedupes watchdogs)
 
 	leaseMu    sync.RWMutex
 	authLeases map[string]*authTokenLease // auth_tokens/<hex> -> lease
+
+	stopCh chan struct{}
+	wg     sync.WaitGroup
 }
 
 type activeSessionState struct {
@@ -115,7 +120,7 @@ func New(
 	if plugs == nil {
 		plugs = plugin.NewRegistry()
 	}
-	return &Handler{
+	h := &Handler{
 		cfgMgr:    cfgMgr,
 		catalog:   cat,
 		affinity:  aff,
@@ -129,8 +134,58 @@ func New(
 			WriteBufferSize: 32 * 1024,
 			CheckOrigin:     func(*http.Request) bool { return true },
 		},
-		sessions:   make(map[string]*activeSessionState),
-		authLeases: make(map[string]*authTokenLease),
+		sessions:         make(map[string]*activeSessionState),
+		webrtcByInteract: make(map[string]string),
+		authLeases:       make(map[string]*authTokenLease),
+		stopCh:           make(chan struct{}),
+	}
+	h.wg.Add(1)
+	go h.leaseSweeper()
+	return h
+}
+
+// Close cancels all active live sessions and WebRTC watchdogs and waits for goroutines to exit.
+func (h *Handler) Close() {
+	if h == nil {
+		return
+	}
+	select {
+	case <-h.stopCh:
+	default:
+		close(h.stopCh)
+	}
+	h.sessMu.RLock()
+	cancels := make([]context.CancelFunc, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		if s.cancel != nil {
+			cancels = append(cancels, s.cancel)
+		}
+	}
+	h.sessMu.RUnlock()
+	for _, c := range cancels {
+		c()
+	}
+	h.wg.Wait()
+}
+
+func (h *Handler) leaseSweeper() {
+	defer h.wg.Done()
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case now := <-ticker.C:
+			utcNow := now.UTC()
+			h.leaseMu.Lock()
+			for k, l := range h.authLeases {
+				if utcNow.After(l.ExpiresAt) {
+					delete(h.authLeases, k)
+				}
+			}
+			h.leaseMu.Unlock()
+		}
 	}
 }
 
@@ -188,10 +243,11 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 		return
 	}
 
-	// 2. Select upstream candidate and reserve fixed concurrency deposit.
+	// 2. Select upstream candidate (honoring token pinned_upstream) and reserve fixed concurrency deposit.
 	cand, err := h.scheduler.Select(cfg, scheduler.SelectConstraints{
 		UpstreamModel:   resolved.UpstreamModel,
 		AllowedBackends: resolved.Config.Backends,
+		PinChannelID:    strings.TrimSpace(tok.PinnedUpstream),
 	})
 	if err != nil {
 		_ = downConn.WriteControl(websocket.CloseMessage,
@@ -256,7 +312,7 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 	}
 	upConn, _, err := dialer.DialContext(r.Context(), upURL, upHeaders)
 	if err != nil {
-		h.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(err.Error()))
+		h.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(proxy.SanitizeError(err)))
 		_ = downConn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "upstream ws dial failed"),
 			time.Now().Add(2*time.Second))
@@ -365,13 +421,25 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 	}()
 
 	// 5. Bidirectional zero-copy pumps (Client <-> Upstream).
+	// Closing both sockets on either pump's exit guarantees one-sided disconnects
+	// immediately unblock the peer ReadMessage and release leases without hanging.
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			cancel()
+			_ = upConn.Close()
+			_ = downConn.Close()
+		})
+	}
+	defer closeBoth()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	// Client -> Upstream
 	go func() {
 		defer wg.Done()
-		defer cancel()
+		defer closeBoth()
 		for {
 			mt, payload, err := downConn.ReadMessage()
 			if err != nil {
@@ -418,7 +486,7 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 	// Upstream -> Client
 	go func() {
 		defer wg.Done()
-		defer cancel()
+		defer closeBoth()
 		for {
 			mt, payload, err := upConn.ReadMessage()
 			if err != nil {
@@ -502,7 +570,7 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 // Records the minted ephemeral token lease so WebRTC calls can be authenticated & monitored by Watchdog.
 func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, interactionID string) {
 	rec, ok := h.affinity.Get(interactionID)
-	if !ok {
+	if !ok || (tok != nil && rec.TokenID != "" && rec.TokenID != tok.ID) {
 		writeJSONErr(w, http.StatusNotFound, "interaction not found in GemMux affinity store")
 		return
 	}
@@ -525,11 +593,15 @@ func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, 
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	resp, err := h.forwardHTTP(r.Context(), cand, r.Method, r.URL.Path, r.URL.RawQuery, r.Header, body)
 	if err != nil {
-		writeJSONErr(w, http.StatusBadGateway, err.Error())
+		writeJSONErr(w, http.StatusBadGateway, proxy.SanitizeError(err))
 		return
 	}
 	defer resp.Body.Close()
 	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+
+	if r.Method == http.MethodDelete && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		h.revokeLocalAuthToken(interactionID, r.URL.Path)
+	}
 
 	if r.Method == http.MethodPost && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var minted struct {
@@ -583,6 +655,14 @@ func (h *Handler) HandleWebRTCSignaling(w http.ResponseWriter, r *http.Request, 
 		writeJSONErr(w, http.StatusUnauthorized, "invalid or expired interaction auth_token")
 		return
 	}
+	if lease.InteractionID != interactionID {
+		writeJSONErr(w, http.StatusForbidden, "auth_token is not bound to this interaction")
+		return
+	}
+	if !isClientTokenActive(cfg, lease.TokenID) {
+		writeJSONErr(w, http.StatusUnauthorized, "client token has been revoked or disabled")
+		return
+	}
 	if !h.isWebRTCAllowed(cfg, lease.Candidate) {
 		writeJSONErr(w, http.StatusUnprocessableEntity,
 			"WebRTC UDP direct mode is disabled on proxied channels; use WSS /v1beta/interactions/live")
@@ -592,7 +672,7 @@ func (h *Handler) HandleWebRTCSignaling(w http.ResponseWriter, r *http.Request, 
 	sdpOffer, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	resp, err := h.forwardHTTP(r.Context(), lease.Candidate, http.MethodPost, r.URL.Path, r.URL.RawQuery, r.Header, sdpOffer)
 	if err != nil {
-		writeJSONErr(w, http.StatusBadGateway, err.Error())
+		writeJSONErr(w, http.StatusBadGateway, proxy.SanitizeError(err))
 		return
 	}
 	defer resp.Body.Close()
@@ -624,10 +704,29 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 		startedAt:     now,
 		cancel:        cancel,
 	}
-	h.registerSession(state)
 
+	// Deduplicate WebRTC watchdogs per interactionID so repeated signaling cannot double-bill.
+	h.sessMu.Lock()
+	if _, exists := h.webrtcByInteract[lease.InteractionID]; exists {
+		h.sessMu.Unlock()
+		cancel()
+		return
+	}
+	h.sessions[state.sessionID] = state
+	h.webrtcByInteract[lease.InteractionID] = state.sessionID
+	h.sessMu.Unlock()
+
+	h.wg.Add(1)
 	go func() {
-		defer h.unregisterSession(sessID)
+		defer h.wg.Done()
+		defer func() {
+			h.sessMu.Lock()
+			delete(h.sessions, sessID)
+			if h.webrtcByInteract[lease.InteractionID] == sessID {
+				delete(h.webrtcByInteract, lease.InteractionID)
+			}
+			h.sessMu.Unlock()
+		}()
 		defer cancel()
 
 		pulse := time.Duration(cfg.Live.BillingPulseSec) * time.Second
@@ -635,23 +734,35 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 		ticker := time.NewTicker(pulse)
 		defer ticker.Stop()
 
+		pollFinished := func() bool {
+			pollCtx, pCancel := context.WithTimeout(sessCtx, 5*time.Second)
+			defer pCancel()
+			resp, err := h.forwardHTTP(pollCtx, lease.Candidate, http.MethodGet, "/v1beta/interactions/"+lease.InteractionID, "", nil, nil)
+			if err != nil || resp == nil {
+				return false
+			}
+			b, readErr := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusNotFound {
+				return true
+			}
+			if readErr != nil {
+				return false
+			}
+			st, _ := vertexnorm.ExtractTopLevelStringField(b, "status")
+			return st == "completed" || st == "cancelled" || st == "failed"
+		}
+
 		lastTick := now
 		for {
 			select {
+			case <-h.stopCh:
+				return
 			case <-sessCtx.Done():
 				return
 			case tickNow := <-ticker.C:
-				// Poll upstream GET /v1beta/interactions/{id} to detect natural session completion.
-				pollCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				resp, err := h.forwardHTTP(pollCtx, lease.Candidate, http.MethodGet, "/v1beta/interactions/"+lease.InteractionID, "", nil, nil)
-				pCancel()
-				if err == nil && resp != nil {
-					b, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
-					_ = resp.Body.Close()
-					st, _ := vertexnorm.ExtractTopLevelStringField(b, "status")
-					if st == "completed" || st == "cancelled" || st == "failed" {
-						return
-					}
+				if pollFinished() {
+					return
 				}
 
 				deltaSec := tickNow.Sub(lastTick).Seconds()
@@ -675,6 +786,36 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 			}
 		}
 	}()
+}
+
+func (h *Handler) revokeLocalAuthToken(interactionID, reqPath string) {
+	idx := strings.Index(reqPath, "/auth_tokens/")
+	suffix := ""
+	if idx >= 0 {
+		suffix = strings.Trim(reqPath[idx+len("/auth_tokens/"):], "/")
+	}
+	h.leaseMu.Lock()
+	for k, l := range h.authLeases {
+		if l.InteractionID != interactionID {
+			continue
+		}
+		if suffix == "" || k == suffix || strings.TrimPrefix(k, "auth_tokens/") == suffix {
+			delete(h.authLeases, k)
+		}
+	}
+	h.leaseMu.Unlock()
+}
+
+func isClientTokenActive(cfg *config.Config, tokenID string) bool {
+	if tokenID == "" {
+		return true
+	}
+	for i := range cfg.Tokens {
+		if cfg.Tokens[i].ID == tokenID {
+			return cfg.Tokens[i].Enabled
+		}
+	}
+	return false
 }
 
 func (h *Handler) revokeWebRTCUpstream(lease *authTokenLease) {

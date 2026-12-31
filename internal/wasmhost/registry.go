@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,7 +20,34 @@ import (
 	"time"
 
 	"github.com/gemmux/gemmux/internal/config"
+	"github.com/gemmux/gemmux/internal/upstream/proxy"
 )
+
+func (m *Manager) registryHTTPClient(timeout time.Duration) *http.Client {
+	if m.registryClientFactory != nil {
+		return m.registryClientFactory(timeout)
+	}
+	return newRegistryHTTPClient(timeout)
+}
+
+func newRegistryHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:         proxy.DialSafePublicContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") || req.URL.User != nil {
+				return errors.New("redirect to non-HTTPS URL blocked")
+			}
+			return nil
+		},
+	}
+}
 
 const maxPluginDownloadBytes = 32 << 20 // 32 MiB hard safety cap
 
@@ -75,8 +103,8 @@ func (m *Manager) FetchRegistry(ctx context.Context, overrideURL string) (*Regis
 		return nil, errors.New("plugins.registry_url is empty")
 	}
 	u, err := url.Parse(regURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil, fmt.Errorf("invalid registry URL %q", regURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return nil, fmt.Errorf("invalid registry URL %q (HTTPS required)", regURL)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -85,9 +113,10 @@ func (m *Manager) FetchRegistry(ctx context.Context, overrideURL string) (*Regis
 	if err != nil {
 		return nil, err
 	}
-	resp, err := m.httpClient.Do(req)
+	client := m.registryHTTPClient(15 * time.Second)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch plugin registry: %w", err)
+		return nil, fmt.Errorf("fetch plugin registry: %s", proxy.SanitizeError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -132,8 +161,8 @@ func (m *Manager) InstallFromRegistry(ctx context.Context, req InstallRequest) (
 		return PluginStatus{}, errors.New("sha256 checksum (64 hex chars) is required for installation")
 	}
 	u, err := url.Parse(strings.TrimSpace(req.WASMURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return PluginStatus{}, fmt.Errorf("invalid wasm_url %q", req.WASMURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return PluginStatus{}, fmt.Errorf("invalid wasm_url %q (HTTPS required)", req.WASMURL)
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -142,10 +171,10 @@ func (m *Manager) InstallFromRegistry(ctx context.Context, req InstallRequest) (
 	if err != nil {
 		return PluginStatus{}, err
 	}
-	client := &http.Client{Timeout: 45 * time.Second}
+	client := m.registryHTTPClient(45 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return PluginStatus{}, fmt.Errorf("download wasm: %w", err)
+		return PluginStatus{}, fmt.Errorf("download wasm: %s", proxy.SanitizeError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -199,6 +228,20 @@ func (m *Manager) InstallFromRegistry(ctx context.Context, req InstallRequest) (
 	if err := atomicWriteFile(filepath.Join(dir, id+".json"), append(sidecarJSON, '\n'), 0o644); err != nil {
 		return PluginStatus{}, err
 	}
+	// Persist admin-approved HTTP privileges into config.yaml so Reload trusts
+	// outbound host allowlists only from authoritative configuration.
+	if req.AllowHTTP {
+		_ = m.cfgMgr.Update(func(c *config.Config) error {
+			for i := range c.Plugins.Entries {
+				if filepath.Base(c.Plugins.Entries[i].File) == id+".wasm" {
+					c.Plugins.Entries[i] = sidecar
+					return nil
+				}
+			}
+			c.Plugins.Entries = append(c.Plugins.Entries, sidecar)
+			return nil
+		})
+	}
 	if err := m.Reload(ctx); err != nil {
 		return PluginStatus{}, err
 	}
@@ -241,6 +284,14 @@ func (m *Manager) SetEnabled(ctx context.Context, pluginID string, enabled bool)
 	if err := atomicWriteFile(sidecarPath, append(rawOut, '\n'), 0o644); err != nil {
 		return err
 	}
+	_ = m.cfgMgr.Update(func(c *config.Config) error {
+		for i := range c.Plugins.Entries {
+			if filepath.Base(c.Plugins.Entries[i].File) == id+".wasm" {
+				c.Plugins.Entries[i].Enabled = enabled
+			}
+		}
+		return nil
+	})
 	return m.Reload(ctx)
 }
 
@@ -253,6 +304,16 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string) error {
 	dir := m.cfgMgr.Get().Plugins.Dir
 	_ = os.Remove(filepath.Join(dir, id+".wasm"))
 	_ = os.Remove(filepath.Join(dir, id+".json"))
+	_ = m.cfgMgr.Update(func(c *config.Config) error {
+		kept := c.Plugins.Entries[:0]
+		for _, e := range c.Plugins.Entries {
+			if filepath.Base(e.File) != id+".wasm" {
+				kept = append(kept, e)
+			}
+		}
+		c.Plugins.Entries = kept
+		return nil
+	})
 	return m.Reload(ctx)
 }
 

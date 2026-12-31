@@ -50,6 +50,7 @@ type Server struct {
 	filesDB   *sql.DB // Optional node-local SQLite handle when ledger runs on PostgreSQL
 	affinity  *affinity.Store
 	files     *files.Manager
+	live      *live.Handler
 	wasm      *wasmhost.Manager
 	telemetry *telemetry.Provider
 	stopBgCh  chan struct{}
@@ -239,12 +240,16 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	})
 	rootHandler = tel.WrapHTTP(rootHandler)
 
+	if strings.TrimSpace(cfg.Server.AdminSecret) == config.DefaultAdminSecret {
+		log.Printf("[gemmux] SECURITY WARNING: server.admin_secret is still set to the default value %q; change it immediately via the Admin Console or config.yaml", config.DefaultAdminSecret)
+	}
 	return &Server{
 		cfgMgr:    cfgMgr,
 		ledger:    led,
 		filesDB:   ownedFilesDB,
 		affinity:  aff,
 		files:     fileMgr,
+		live:      liveHandler,
 		wasm:      wasmMgr,
 		telemetry: tel,
 		stopBgCh:  stopBgCh,
@@ -300,6 +305,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	if s.wasm != nil {
 		_ = s.wasm.Close(ctx)
+	}
+	if s.live != nil {
+		s.live.Close()
 	}
 	if s.files != nil {
 		s.files.Close()

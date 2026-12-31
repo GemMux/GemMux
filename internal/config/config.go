@@ -249,12 +249,16 @@ func (o OverrideRules) IsEmpty() bool {
 	return len(o.ForceSet) == 0 && len(o.DefaultSet) == 0 && len(o.StripPaths) == 0
 }
 
+// DefaultAdminSecret is the starter admin secret written by DefaultConfig.
+// Operators are prompted to replace it on first console login.
+const DefaultAdminSecret = "gemmux-change-me"
+
 // DefaultConfig returns a minimal ready-to-run starter configuration.
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
 			Listen:          ":8080",
-			AdminSecret:     "gemmux-change-me",
+			AdminSecret:     DefaultAdminSecret,
 			SQLitePath:      "./data/gemmux.db",
 			RequestMaxBytes: 100 << 20, // 100 MiB
 		},
@@ -448,6 +452,9 @@ func IsPlaceholderSecret(v string) bool {
 
 // Validate checks structural invariants before activating or saving a Config.
 func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Server.AdminSecret) == "" {
+		return fmt.Errorf("server.admin_secret cannot be empty")
+	}
 	switch c.Storage.Driver {
 	case "", "sqlite":
 	case "postgres":

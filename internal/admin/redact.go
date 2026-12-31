@@ -69,6 +69,7 @@ func redactConfig(src *config.Config) (*config.Config, error) {
 
 	for i := range out.Upstreams.AIStudio {
 		ch := &out.Upstreams.AIStudio[i]
+		ch.BaseURL = sanitizeURLOrDSN(ch.BaseURL)
 		ch.ProxyURL = sanitizeURLOrDSN(ch.ProxyURL)
 		for j := range ch.Keys {
 			ch.Keys[j].APIKey = maskSecret(ch.Keys[j].APIKey)
@@ -279,6 +280,9 @@ func mergeAIStudioChannels(existing []config.AIStudioChannel, raw json.RawMessag
 		}
 
 		var err error
+		if mergedCh.BaseURL, err = restoreSanitizedURL(mergedCh.BaseURL, prev.BaseURL, fmt.Sprintf("upstreams.aistudio[%d].base_url", idx)); err != nil {
+			return nil, err
+		}
 		if mergedCh.ProxyURL, err = restoreSanitizedURL(mergedCh.ProxyURL, prev.ProxyURL, fmt.Sprintf("upstreams.aistudio[%d].proxy_url", idx)); err != nil {
 			return nil, err
 		}

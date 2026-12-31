@@ -316,7 +316,7 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request, tokenID s
 
 	// 2. Resumable chunk upload / query / cancel / finalize.
 	if uploadID := strings.TrimSpace(r.URL.Query().Get("upload_id")); uploadID != "" {
-		m.handleResumableSession(w, r, uploadID, cmd)
+		m.handleResumableSession(w, r, tokenID, uploadID, cmd)
 		return
 	}
 
@@ -342,11 +342,11 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request, tokenID s
 	_, _ = w.Write(resumable.MarshalFileEnvelope(res))
 }
 
-func (m *Manager) handleResumableSession(w http.ResponseWriter, r *http.Request, uploadID string, cmd resumable.Command) {
+func (m *Manager) handleResumableSession(w http.ResponseWriter, r *http.Request, tokenID, uploadID string, cmd resumable.Command) {
 	m.sessMu.Lock()
 	sess, ok := m.sessions[uploadID]
 	m.sessMu.Unlock()
-	if !ok {
+	if !ok || (tokenID != "" && sess.tokenID != "" && sess.tokenID != tokenID) {
 		writeFileErr(w, http.StatusNotFound, "resumable upload session not found or expired")
 		return
 	}
@@ -471,15 +471,16 @@ func (m *Manager) commitStagedFile(tokenID, displayName, mimeType string, sizeBy
 	cfg := m.cfgMgr.Get().Files
 	exp := now.Add(time.Duration(cfg.RetentionHours) * time.Hour)
 
-	// SHA-256 content-addressable deduplication: reuse active unexpired staged file!
+	// SHA-256 content-addressable deduplication scoped strictly to the owning token_id
+	// so multi-tenant uploads never cross-expose virtual file IDs.
 	var existingID, existingPath, existingMIME string
 	var existingCreated, existingExp int64
 	err := m.db.QueryRow(
 		`SELECT gmux_id, local_path, mime_type, created_at, expires_at
 		 FROM file_entries
-		 WHERE sha256_hex = ? AND expires_at > ? AND local_evicted = 0
+		 WHERE sha256_hex = ? AND token_id = ? AND expires_at > ? AND local_evicted = 0
 		 ORDER BY expires_at DESC LIMIT 1`,
-		shaHex, now.Unix(),
+		shaHex, tokenID, now.Unix(),
 	).Scan(&existingID, &existingPath, &existingMIME, &existingCreated, &existingExp)
 	if err == nil && existingID != "" {
 		if _, statErr := os.Stat(existingPath); statErr == nil {
@@ -545,8 +546,8 @@ func (m *Manager) HandleFileMetadata(w http.ResponseWriter, r *http.Request, tok
 		var sz, ct, exp int64
 		err := m.db.QueryRow(
 			`SELECT display_name, mime_type, size_bytes, sha256_hex, created_at, expires_at
-			 FROM file_entries WHERE gmux_id = ? AND expires_at > ?`,
-			gmuxID, time.Now().UTC().Unix(),
+			 FROM file_entries WHERE gmux_id = ? AND token_id = ? AND expires_at > ?`,
+			gmuxID, tokenID, time.Now().UTC().Unix(),
 		).Scan(&dn, &mt, &sz, &sha, &ct, &exp)
 		if err != nil {
 			writeFileErr(w, http.StatusNotFound, "file not found")
@@ -556,7 +557,10 @@ func (m *Manager) HandleFileMetadata(w http.ResponseWriter, r *http.Request, tok
 		_ = json.NewEncoder(w).Encode(resumable.BuildFileResource(gmuxID, dn, mt, sz, sha, time.Unix(ct, 0).UTC(), time.Unix(exp, 0).UTC()))
 
 	case http.MethodDelete:
-		m.DeleteFile(r.Context(), gmuxID)
+		if !m.DeleteFileForToken(r.Context(), gmuxID, tokenID) {
+			writeFileErr(w, http.StatusNotFound, "file not found")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 
@@ -570,22 +574,31 @@ func (m *Manager) HandleFileMetadata(w http.ResponseWriter, r *http.Request, tok
 // lock so concurrent requests never upload the same file twice, and returns both
 // the resolved upstream URI and the exact persisted MIMEType for Vertex backfill.
 func (m *Manager) ResolveForCandidate(ctx context.Context, gmuxID string, cand scheduler.Candidate) (vertexnorm.FileResolution, error) {
-	return m.ResolveForCandidateWithModel(ctx, gmuxID, cand, "")
+	return m.ResolveForTokenCandidateWithModel(ctx, "", gmuxID, cand, "")
 }
 
 // ResolveForCandidateWithModel selects the region-matched Vertex GCS bucket
 // (using gcs_buckets[us|eu|global] with gcs_bucket fallback) for upstreamModel.
 func (m *Manager) ResolveForCandidateWithModel(ctx context.Context, gmuxID string, cand scheduler.Candidate, upstreamModel string) (vertexnorm.FileResolution, error) {
+	return m.ResolveForTokenCandidateWithModel(ctx, "", gmuxID, cand, upstreamModel)
+}
+
+// ResolveForTokenCandidateWithModel enforces tenant token_id ownership when tokenID is
+// non-empty before lazily streaming a staged gmux_* file to the chosen upstream candidate.
+func (m *Manager) ResolveForTokenCandidateWithModel(ctx context.Context, tokenID, gmuxID string, cand scheduler.Candidate, upstreamModel string) (vertexnorm.FileResolution, error) {
 	now := time.Now().UTC()
 
-	var mimeType, localPath string
+	var ownerToken, mimeType, localPath string
 	var sizeBytes int64
 	var localEvicted int
 	err := m.db.QueryRow(
-		`SELECT mime_type, local_path, size_bytes, local_evicted FROM file_entries WHERE gmux_id = ? AND expires_at > ?`,
+		`SELECT token_id, mime_type, local_path, size_bytes, local_evicted FROM file_entries WHERE gmux_id = ? AND expires_at > ?`,
 		gmuxID, now.Unix(),
-	).Scan(&mimeType, &localPath, &sizeBytes, &localEvicted)
+	).Scan(&ownerToken, &mimeType, &localPath, &sizeBytes, &localEvicted)
 	if err != nil {
+		return vertexnorm.FileResolution{}, fmt.Errorf("virtual file %q not found or expired", gmuxID)
+	}
+	if tokenID != "" && ownerToken != "" && ownerToken != tokenID {
 		return vertexnorm.FileResolution{}, fmt.Errorf("virtual file %q not found or expired", gmuxID)
 	}
 	_, _ = m.db.Exec(`UPDATE file_entries SET last_accessed_at = ? WHERE gmux_id = ?`, now.Unix(), gmuxID)
@@ -684,7 +697,7 @@ func (m *Manager) pushToAIStudioFiles(
 
 	startResp, err := client.Do(startReq)
 	if err != nil {
-		return "", "", err
+		return "", "", errors.New(proxy.SanitizeError(err))
 	}
 	startErrBody, _ := io.ReadAll(io.LimitReader(startResp.Body, 64<<10))
 	_ = startResp.Body.Close()
@@ -694,9 +707,12 @@ func (m *Manager) pushToAIStudioFiles(
 	if startResp.StatusCode >= 400 {
 		return "", "", fmt.Errorf("aistudio files start HTTP %d: %s", startResp.StatusCode, string(startErrBody))
 	}
-	uploadURL := startResp.Header.Get("X-Goog-Upload-URL")
+	uploadURL := strings.TrimSpace(startResp.Header.Get("X-Goog-Upload-URL"))
 	if uploadURL == "" {
 		return "", "", fmt.Errorf("aistudio files start missing X-Goog-Upload-URL")
+	}
+	if err := validateUpstreamUploadURL(startURL, uploadURL); err != nil {
+		return "", "", err
 	}
 
 	// Step 2: Stream file bytes via io.Pipe (constant < 8 MB memory footprint).
@@ -724,7 +740,7 @@ func (m *Manager) pushToAIStudioFiles(
 
 	upResp, err := client.Do(upReq)
 	if err != nil {
-		return "", "", err
+		return "", "", errors.New(proxy.SanitizeError(err))
 	}
 	respBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256<<10))
 	_ = upResp.Body.Close()
@@ -803,7 +819,7 @@ func (m *Manager) pushToVertexGCS(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", errors.New(proxy.SanitizeError(err))
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	_ = resp.Body.Close()
@@ -830,6 +846,14 @@ func (m *Manager) ensureLocalCapacity(cfg config.FilesConfig, incomingBytes int6
 	}
 
 	// Evict LRU local physical files that already exist in at least one cloud upstream.
+	// Collect rows and close the cursor BEFORE running UPDATE so SQLite's single-connection
+	// pool (SetMaxOpenConns(1)) never deadlocks on a nested write.
+	type evictCandidate struct {
+		id   string
+		path string
+		size int64
+	}
+	var candidates []evictCandidate
 	rows, err := m.db.Query(
 		`SELECT fe.gmux_id, fe.local_path, fe.size_bytes
 		 FROM file_entries fe
@@ -839,22 +863,67 @@ func (m *Manager) ensureLocalCapacity(cfg config.FilesConfig, incomingBytes int6
 		time.Now().UTC().Unix(),
 	)
 	if err == nil {
-		defer rows.Close()
-		for rows.Next() && currentBytes+incomingBytes > highWatermark {
-			var id, path string
-			var sz int64
-			if rows.Scan(&id, &path, &sz) == nil {
-				_ = os.Remove(path)
-				_, _ = m.db.Exec(`UPDATE file_entries SET local_evicted = 1 WHERE gmux_id = ?`, id)
-				currentBytes -= sz
+		for rows.Next() {
+			var c evictCandidate
+			if rows.Scan(&c.id, &c.path, &c.size) == nil {
+				candidates = append(candidates, c)
 			}
 		}
+		_ = rows.Close()
+	}
+	for _, c := range candidates {
+		if currentBytes+incomingBytes <= highWatermark {
+			break
+		}
+		_ = os.Remove(c.path)
+		_, _ = m.db.Exec(`UPDATE file_entries SET local_evicted = 1 WHERE gmux_id = ?`, c.id)
+		currentBytes -= c.size
 	}
 
 	if currentBytes+incomingBytes > cfg.MaxLocalBytes {
 		return fmt.Errorf("%w: local staging dir full (%d / %d bytes)", ErrStorageQuotaExceeded, currentBytes+incomingBytes, cfg.MaxLocalBytes)
 	}
 	return nil
+}
+
+// validateUpstreamUploadURL ensures the X-Goog-Upload-URL returned by an AI Studio
+// upstream stays on the same scheme/host (or *.googleapis.com for official endpoints).
+func validateUpstreamUploadURL(startURL, uploadURL string) error {
+	su, err := url.Parse(startURL)
+	if err != nil {
+		return fmt.Errorf("invalid start URL: %w", err)
+	}
+	uu, err := url.Parse(uploadURL)
+	if err != nil || (uu.Scheme != "http" && uu.Scheme != "https") || uu.Hostname() == "" {
+		return errors.New("aistudio files start returned invalid X-Goog-Upload-URL")
+	}
+	if uu.User != nil {
+		return errors.New("aistudio files start returned X-Goog-Upload-URL with embedded credentials")
+	}
+	startHost := strings.ToLower(su.Hostname())
+	upHost := strings.ToLower(uu.Hostname())
+	if upHost == startHost && strings.EqualFold(uu.Scheme, su.Scheme) {
+		return nil
+	}
+	if strings.EqualFold(uu.Scheme, "https") &&
+		(startHost == "googleapis.com" || strings.HasSuffix(startHost, ".googleapis.com")) &&
+		(upHost == "googleapis.com" || strings.HasSuffix(upHost, ".googleapis.com")) {
+		return nil
+	}
+	return fmt.Errorf("aistudio files start returned untrusted upload host %q", uu.Host)
+}
+
+// DeleteFileForToken deletes a virtual file only when owned by tokenID.
+func (m *Manager) DeleteFileForToken(ctx context.Context, gmuxID, tokenID string) bool {
+	var owner string
+	if err := m.db.QueryRow(`SELECT token_id FROM file_entries WHERE gmux_id = ?`, gmuxID).Scan(&owner); err != nil {
+		return false
+	}
+	if tokenID != "" && owner != "" && owner != tokenID {
+		return false
+	}
+	m.DeleteFile(ctx, gmuxID)
+	return true
 }
 
 // DeleteFile deletes a virtual file locally and triggers best-effort remote deletion on GCS/AI Studio.

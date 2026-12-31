@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,8 +35,38 @@ import (
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 
 	"github.com/gemmux/gemmux/internal/config"
+	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/pkg/plugin"
 )
+
+const (
+	maxWASMStdoutBytes     = 1 << 20 // 1 MiB host capture ceiling per invocation
+	maxWASMStderrBytes     = 64 << 10
+	maxUsageSettledWorkers = 16
+)
+
+type limitedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.overflow = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = b.buf.Write(p[:rem])
+		b.overflow = true
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
 
 // PluginStatus exposes runtime telemetry of a loaded WASM plugin for the WebUI.
 type PluginStatus struct {
@@ -102,8 +133,10 @@ type httpPolicy struct {
 type Manager struct {
 	plugin.BasePlugin
 
-	cfgMgr     *config.Manager
-	httpClient *http.Client
+	cfgMgr                *config.Manager
+	httpClient            *http.Client
+	registryClientFactory func(timeout time.Duration) *http.Client
+	usageSem              chan struct{}
 
 	mu       sync.RWMutex
 	runtime  wazero.Runtime
@@ -119,10 +152,23 @@ func New(ctx context.Context, cfgMgr *config.Manager) (*Manager, error) {
 	cfg := cfgMgr.Get().Plugins
 	_ = os.MkdirAll(cfg.Dir, 0o755)
 
+	safeTransport := &http.Transport{
+		DialContext:           proxy.DialSafePublicContext(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}),
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		MaxIdleConns:          32,
+	}
 	m := &Manager{
-		cfgMgr:     cfgMgr,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
-		stopCh:     make(chan struct{}),
+		cfgMgr: cfgMgr,
+		httpClient: &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: safeTransport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		usageSem: make(chan struct{}, maxUsageSettledWorkers),
+		stopCh:   make(chan struct{}),
 	}
 	if err := m.initRuntime(ctx, cfg.MaxMemoryPages); err != nil {
 		return nil, err
@@ -226,15 +272,18 @@ func (m *Manager) hostHTTPCall(ctx context.Context, mod api.Module, reqPtr, reqL
 }
 
 func isHostAllowed(rawURL string, allow map[string]bool) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	if allow["*"] || allow[host] {
-		return true
+	if host == "" {
+		return false
 	}
-	return false
+	if ip := net.ParseIP(host); ip != nil && proxy.IsBlockedSSRFIP(ip) {
+		return false
+	}
+	return allow[host]
 }
 
 // Reload scans config.yaml plugin entries + plugins.dir/*.wasm and recompiles modules cleanly.
@@ -285,8 +334,10 @@ func (m *Manager) Reload(ctx context.Context) error {
 					if len(sidecar.Hooks) > 0 {
 						entry.Hooks = sidecar.Hooks
 					}
-					entry.AllowHTTP = sidecar.AllowHTTP
-					entry.AllowedHosts = sidecar.AllowedHosts
+					// Never let an unmanaged sidecar manifest self-grant outbound HTTP privileges
+					// without explicit config.yaml approval.
+					entry.AllowHTTP = false
+					entry.AllowedHosts = nil
 					entry.Config = sidecar.Config
 					entry.SHA256 = sidecar.SHA256
 				}
@@ -541,16 +592,22 @@ func (m *Manager) OnUsageSettled(_ context.Context, usage *plugin.UsageRecord) {
 	}
 	for _, cp := range targets {
 		pluginCopy := cp
-		go func() {
-			_, _ = m.invoke(context.Background(), pluginCopy, InvocationInput{
-				Hook:      "usage_settled",
-				RequestID: usage.RequestID,
-				TokenID:   usage.TokenID,
-				Model:     usage.Model,
-				Usage:     usage,
-				Config:    pluginCopy.entry.Config,
-			})
-		}()
+		select {
+		case m.usageSem <- struct{}{}:
+			go func() {
+				defer func() { <-m.usageSem }()
+				_, _ = m.invoke(context.Background(), pluginCopy, InvocationInput{
+					Hook:      "usage_settled",
+					RequestID: usage.RequestID,
+					TokenID:   usage.TokenID,
+					Model:     usage.Model,
+					Usage:     usage,
+					Config:    pluginCopy.entry.Config,
+				})
+			}()
+		default:
+			// Bounded worker pool saturated; drop non-blocking telemetry webhook rather than exhausting RAM.
+		}
 	}
 }
 
@@ -587,13 +644,14 @@ func (m *Manager) invoke(ctx context.Context, cp *compiledPlugin, in InvocationI
 	if err != nil {
 		return InvocationOutput{}, err
 	}
-	var stdout, stderr bytes.Buffer
+	stdout := &limitedBuffer{limit: maxWASMStdoutBytes}
+	stderr := &limitedBuffer{limit: maxWASMStderrBytes}
 
 	modCfg := wazero.NewModuleConfig().
 		WithName("").
 		WithStdin(bytes.NewReader(stdinBytes)).
-		WithStdout(&stdout).
-		WithStderr(&stderr).
+		WithStdout(stdout).
+		WithStderr(stderr).
 		WithArgs(cp.entry.Name)
 
 	m.mu.RLock()
@@ -608,10 +666,13 @@ func (m *Manager) invoke(ctx context.Context, cp *compiledPlugin, in InvocationI
 		_ = inst.Close(context.Background())
 	}
 	if err != nil {
-		return InvocationOutput{}, fmt.Errorf("wasm plugin %q failed: %w (stderr=%s)", cp.entry.Name, err, stderr.String())
+		return InvocationOutput{}, fmt.Errorf("wasm plugin %q failed: %w (stderr=%s)", cp.entry.Name, err, stderr.buf.String())
+	}
+	if stdout.overflow {
+		return InvocationOutput{}, fmt.Errorf("wasm plugin %q stdout exceeded %d byte limit", cp.entry.Name, maxWASMStdoutBytes)
 	}
 
-	rawOut := bytes.TrimSpace(stdout.Bytes())
+	rawOut := bytes.TrimSpace(stdout.buf.Bytes())
 	if len(rawOut) == 0 {
 		return InvocationOutput{Action: "pass"}, nil
 	}

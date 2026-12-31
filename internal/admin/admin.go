@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gemmux/gemmux/internal/catalog"
@@ -40,7 +42,15 @@ type Handler struct {
 	wasm        *wasmhost.Manager
 	injector    *desktop.Injector
 	mux         *http.ServeMux
+
+	authMu     sync.Mutex
+	failedAuth map[string][]time.Time
 }
+
+const (
+	adminAuthMaxFailures = 20
+	adminAuthWindow      = time.Minute
+)
 
 // New constructs the Admin REST API handler.
 func New(cfgMgr *config.Manager, cat *catalog.Catalog, sched *scheduler.Scheduler, led *ledger.Ledger, pool *proxy.Pool) *Handler {
@@ -52,6 +62,7 @@ func New(cfgMgr *config.Manager, cat *catalog.Catalog, sched *scheduler.Schedule
 		proxyPool:   pool,
 		vertexTrans: vertex.New(pool),
 		mux:         http.NewServeMux(),
+		failedAuth:  make(map[string][]time.Time),
 	}
 	h.routes()
 	return h
@@ -70,6 +81,8 @@ func (h *Handler) AttachV03Modules(wm *wasmhost.Manager, inj *desktop.Injector) 
 }
 
 func (h *Handler) routes() {
+	h.mux.HandleFunc("GET /api/admin/v1/auth/status", h.handleAuthStatus)
+	h.mux.HandleFunc("POST /api/admin/v1/auth/change-secret", h.handleChangeSecret)
 	h.mux.HandleFunc("GET /api/admin/v1/dashboard", h.handleDashboard)
 	h.mux.HandleFunc("POST /api/admin/v1/health/reset", h.handleHealthReset)
 	h.mux.HandleFunc("GET /api/admin/v1/config", h.handleGetConfig)
@@ -290,17 +303,30 @@ func (h *Handler) handleLiveStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if isMutatingMethod(r.Method) && !isAllowedOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin admin mutation rejected"})
+		return
+	}
+	ip := clientIP(r)
+	if h.isAuthRateLimited(ip) {
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed authentication attempts; retry in 60 seconds"})
+		return
+	}
 	if !h.authorized(r) {
+		h.recordAuthFailure(ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or missing admin secret"})
 		return
 	}
+	h.clearAuthFailures(ip)
 	h.mux.ServeHTTP(w, r)
 }
 
 func (h *Handler) authorized(r *http.Request) bool {
 	secret := strings.TrimSpace(h.cfgMgr.Get().Server.AdminSecret)
+	// Fail-closed: never grant unauthenticated admin access if admin_secret is empty.
 	if secret == "" {
-		return true
+		return false
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
 	if provided == "" {
@@ -310,6 +336,135 @@ func (h *Handler) authorized(r *http.Request) bool {
 		}
 	}
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) == 1
+}
+
+func (h *Handler) isDefaultAdminSecret() bool {
+	return strings.TrimSpace(h.cfgMgr.Get().Server.AdminSecret) == config.DefaultAdminSecret
+}
+
+func (h *Handler) handleAuthStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"must_change_admin_secret": h.isDefaultAdminSecret(),
+	})
+}
+
+func (h *Handler) handleChangeSecret(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NewSecret string `json:"new_secret"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	next := strings.TrimSpace(req.NewSecret)
+	if len(next) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new admin secret must be at least 8 characters"})
+		return
+	}
+	if next == config.DefaultAdminSecret || next == RedactedSecret {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new admin secret cannot be the default or redacted placeholder"})
+		return
+	}
+	if err := h.cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = next
+		return nil
+	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                   "updated",
+		"must_change_admin_secret": false,
+	})
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	// Allow Wails desktop WebView origin.
+	if strings.EqualFold(u.Scheme, "wails") || strings.EqualFold(u.Hostname(), "wails.localhost") {
+		return true
+	}
+	if r.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	if ra := strings.TrimSpace(r.RemoteAddr); ra != "" {
+		return ra
+	}
+	return "local"
+}
+
+func (h *Handler) isAuthRateLimited(ip string) bool {
+	cutoff := time.Now().Add(-adminAuthWindow)
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	list := h.failedAuth[ip]
+	if len(list) == 0 {
+		return false
+	}
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(h.failedAuth, ip)
+		return false
+	}
+	h.failedAuth[ip] = kept
+	return len(kept) >= adminAuthMaxFailures
+}
+
+func (h *Handler) recordAuthFailure(ip string) {
+	now := time.Now()
+	cutoff := now.Add(-adminAuthWindow)
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	// Bound tracked IP entries to prevent memory growth under distributed scans.
+	if len(h.failedAuth) > 4096 {
+		for k, v := range h.failedAuth {
+			if len(v) == 0 || !v[len(v)-1].After(cutoff) {
+				delete(h.failedAuth, k)
+			}
+		}
+	}
+	list := h.failedAuth[ip]
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	h.failedAuth[ip] = append(kept, now)
+}
+
+func (h *Handler) clearAuthFailures(ip string) {
+	h.authMu.Lock()
+	delete(h.failedAuth, ip)
+	h.authMu.Unlock()
 }
 
 func (h *Handler) handleDashboard(w http.ResponseWriter, _ *http.Request) {
@@ -327,6 +482,7 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"must_change_admin_secret": h.isDefaultAdminSecret(),
 		"summary": map[string]any{
 			"aistudio_channels": len(cfg.Upstreams.AIStudio),
 			"vertex_channels":   len(cfg.Upstreams.Vertex),
@@ -615,12 +771,25 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 	}
 
 	savedLookup := req.AIStudio == nil
+	baseURLChanged := false
 	if req.AIStudio != nil {
 		ch = *req.AIStudio
 		if existing != nil {
+			if restoredBase, err := restoreSanitizedURL(ch.BaseURL, existing.BaseURL, "base_url"); err == nil {
+				ch.BaseURL = restoredBase
+			}
 			if restoredProxy, err := restoreSanitizedURL(ch.ProxyURL, existing.ProxyURL, "proxy_url"); err == nil {
 				ch.ProxyURL = restoredProxy
 			}
+			normBase := func(u string) string {
+				u = strings.TrimRight(strings.TrimSpace(config.ResolveEnvOnly(u)), "/")
+				if u == "" {
+					return "https://generativelanguage.googleapis.com"
+				}
+				return u
+			}
+			baseURLChanged = !strings.EqualFold(normBase(ch.BaseURL), normBase(existing.BaseURL))
+
 			existingKeys := make(map[string]config.AIStudioKey, len(existing.Keys))
 			for _, k := range existing.Keys {
 				if k.ID != "" {
@@ -629,7 +798,9 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 			}
 			keysCopy := make([]config.AIStudioKey, len(ch.Keys))
 			for idx, k := range ch.Keys {
-				if k.APIKey == RedactedSecret {
+				// Never restore a saved redacted API key when the draft changed base_url
+				// (prevents exfiltrating a saved credential to an untrusted probe host).
+				if k.APIKey == RedactedSecret && !baseURLChanged {
 					if prev, ok := existingKeys[k.ID]; ok {
 						k.APIKey = prev.APIKey
 					} else if idx < len(existing.Keys) {
@@ -639,6 +810,14 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 				keysCopy[idx] = k
 			}
 			ch.Keys = keysCopy
+		}
+		// Expand ${ENV_VAR} / file:// references on unsaved draft probes.
+		ch.BaseURL = config.ResolveEnvOnly(ch.BaseURL)
+		ch.ProxyURL = config.ResolveSecretValue(ch.ProxyURL)
+		for i := range ch.Keys {
+			if ch.Keys[i].APIKey != RedactedSecret {
+				ch.Keys[i].APIKey = config.ResolveSecretValue(ch.Keys[i].APIKey)
+			}
 		}
 	} else if existing != nil {
 		ch = *existing
@@ -697,7 +876,9 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 
 	if targetKey.APIKey == RedactedSecret {
 		errMsg := "API key is redacted; enter an API key to test"
-		if savedLookup && ch.ID != "" {
+		if baseURLChanged {
+			errMsg = "base_url changed; re-enter the API key to probe a new endpoint"
+		} else if savedLookup && ch.ID != "" {
 			h.scheduler.ReportProbeFailure(cand, errMsg)
 		}
 		writeJSON(w, http.StatusOK, upstreamTestResponse{
@@ -817,6 +998,15 @@ func (h *Handler) probeVertex(w http.ResponseWriter, r *http.Request, cfg *confi
 			if ch.CredentialsJSON == RedactedSecret {
 				ch.CredentialsJSON = existing.CredentialsJSON
 			}
+		}
+		// Expand ${ENV_VAR} / file:// references on unsaved draft probes.
+		ch.ProxyURL = config.ResolveSecretValue(ch.ProxyURL)
+		if ch.ExpressAPIKey != RedactedSecret {
+			ch.ExpressAPIKey = config.ResolveSecretValue(ch.ExpressAPIKey)
+		}
+		ch.CredentialsFile = config.ResolveSecretValue(ch.CredentialsFile)
+		if ch.CredentialsJSON != RedactedSecret {
+			ch.CredentialsJSON = config.ResolveSecretValue(ch.CredentialsJSON)
 		}
 	} else if existing != nil {
 		ch = *existing

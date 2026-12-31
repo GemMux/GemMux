@@ -1,11 +1,11 @@
 module github.com/gemmux/gemmux
 
-go 1.26.10
+go 1.26.12
 
 require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/gemmux/cpa-translator v0.1.0
+	github.com/gemmux/cpa-translator v0.1.1
 	github.com/gemmux/gemmux-sdk v1.0.1
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3

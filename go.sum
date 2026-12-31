@@ -30,8 +30,8 @@ github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx5
 github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
 github.com/gabriel-vasile/mimetype v1.4.3 h1:in2uUcidCuFcDKtdcBxlR0rJ1+fsokWf+uqxgUFjbI0=
 github.com/gabriel-vasile/mimetype v1.4.3/go.mod h1:d8uq/6HKRL6CGdk+aubisF/M5GcPfT7nKyLpA0lbSSk=
-github.com/gemmux/cpa-translator v0.1.0 h1:FqJkz50w35nt7gSigQ8cP2JEVmqk2GedenkGvc5kq0k=
-github.com/gemmux/cpa-translator v0.1.0/go.mod h1:mq4l4JarbTpEm/mZkFG77icXL1lYLi240eJl/DYAqM0=
+github.com/gemmux/cpa-translator v0.1.1 h1:GaLTC6/1M+yMWC/p0zCDI911dZJfx9feg3gEwk20+nw=
+github.com/gemmux/cpa-translator v0.1.1/go.mod h1:mq4l4JarbTpEm/mZkFG77icXL1lYLi240eJl/DYAqM0=
 github.com/gemmux/gemmux-sdk v1.0.1 h1:tYwR6chUTI6E8yM+BH3Z3uLRySy5Ejm9BCLh5nwlgcA=
 github.com/gemmux/gemmux-sdk v1.0.1/go.mod h1:XieSpgZ/xLmZJZXqw62hdDH/5vDYaalzAwIavMKH0Zk=
 github.com/gin-contrib/sse v0.1.0 h1:Y/yl/+YNO8GZSjAhjMsSuLt29uWRFHdHYUb5lYOV9qE=
