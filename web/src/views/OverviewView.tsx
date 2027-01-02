@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react'
+import { useMemo, useRef } from 'react'
 import {
   Activity,
   Check,
@@ -22,6 +22,7 @@ import {
   type UsageLog,
 } from '../types'
 import { formatStatusLabel } from '../lib/format'
+import { useOverlayFocus } from '../lib/useOverlayFocus'
 import { MetricCard, StatusPill, type PillTone } from '../components/MetricCard'
 
 interface OverviewViewProps {
@@ -86,14 +87,18 @@ export function OverviewView({
   copiedKey,
   onCopy,
 }: OverviewViewProps) {
-  useEffect(() => {
-    if (!selectedUsage) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onSelectUsage(null)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [selectedUsage, onSelectUsage])
+  const inspectorRef = useRef<HTMLElement>(null)
+  const inspectorCloseButtonRef = useRef<HTMLButtonElement>(null)
+
+  useOverlayFocus({
+    open: Boolean(selectedUsage),
+    containerRef: inspectorRef,
+    trapFocus: false,
+    initialFocusRef: inspectorCloseButtonRef,
+    dismissible: true,
+    onEscape: () => onSelectUsage(null),
+    focusTriggerKey: selectedUsage?.id ?? null,
+  })
 
   const channelScopes = useMemo(
     () =>
@@ -327,20 +332,20 @@ export function OverviewView({
                     (scopeView === 'token' && usageFilters.token_id === s.scope_id)
                   const dailyPct =
                     caps?.daily && caps.daily > 0 ? (s.daily_spent_usd / caps.daily) * 100 : null
+                  const toggleScopeFilter = () =>
+                    scopeView === 'channel'
+                      ? onUpdateUsageFilter(
+                          'channel_id',
+                          usageFilters.channel_id === s.scope_id ? '' : s.scope_id,
+                        )
+                      : onUpdateUsageFilter(
+                          'token_id',
+                          usageFilters.token_id === s.scope_id ? '' : s.scope_id,
+                        )
                   return (
                     <tr
                       key={`${s.scope_type}:${s.scope_id}`}
-                      onClick={() =>
-                        scopeView === 'channel'
-                          ? onUpdateUsageFilter(
-                              'channel_id',
-                              usageFilters.channel_id === s.scope_id ? '' : s.scope_id,
-                            )
-                          : onUpdateUsageFilter(
-                              'token_id',
-                              usageFilters.token_id === s.scope_id ? '' : s.scope_id,
-                            )
-                      }
+                      onClick={toggleScopeFilter}
                       className={`cursor-pointer transition-colors ${
                         isFiltered
                           ? 'bg-blue-50/80 dark:bg-blue-500/15'
@@ -348,10 +353,18 @@ export function OverviewView({
                       }`}
                     >
                       <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">
-                        <span className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          aria-pressed={isFiltered}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            toggleScopeFilter()
+                          }}
+                          className="inline-flex items-center gap-2 rounded text-left font-medium text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
+                        >
                           <span>{s.scope_id}</span>
                           {isFiltered && <StatusPill label="FILTERED" tone="brand" />}
-                        </span>
+                        </button>
                       </td>
                       <td className="py-2.5 px-4 text-right">
                         <span>${s.daily_spent_usd.toFixed(4)}</span>
@@ -682,7 +695,6 @@ export function OverviewView({
                   return (
                     <tr
                       key={u.id}
-                      aria-selected={isSelected}
                       onClick={() => onSelectUsage(u)}
                       className={`cursor-pointer transition-colors ${
                         isSelected
@@ -691,7 +703,18 @@ export function OverviewView({
                       }`}
                     >
                       <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {u.created_at.replace('T', ' ').slice(0, 19)}
+                        <button
+                          type="button"
+                          aria-expanded={isSelected}
+                          aria-label={`Inspect request ${u.request_id || `#${u.id}`} (${u.model}) at ${u.created_at.replace('T', ' ').slice(0, 19)} UTC`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onSelectUsage(u)
+                          }}
+                          className="rounded text-left text-slate-600 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
+                        >
+                          {u.created_at.replace('T', ' ').slice(0, 19)}
+                        </button>
                       </td>
                       <td className="py-2.5 px-4 text-slate-900 dark:text-slate-100">
                         {u.token_id}
@@ -727,6 +750,8 @@ export function OverviewView({
       {/* Request Inspector Drawer */}
       {selectedUsage && (
         <aside
+          ref={inspectorRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="false"
           aria-label="Request Inspector"
@@ -738,6 +763,7 @@ export function OverviewView({
                 Request Inspector
               </h3>
               <button
+                ref={inspectorCloseButtonRef}
                 type="button"
                 aria-label="Close Inspector"
                 onClick={() => onSelectUsage(null)}

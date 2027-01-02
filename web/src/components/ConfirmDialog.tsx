@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useRef, useState } from 'react'
 import { AlertTriangle, X } from 'lucide-react'
 import type { ConfirmRequest } from '../types'
+import { useOverlayFocus } from '../lib/useOverlayFocus'
 
 interface ConfirmDialogProps {
   request: ConfirmRequest | null
@@ -9,17 +10,17 @@ interface ConfirmDialogProps {
 
 export function ConfirmDialog({ request, onClose }: ConfirmDialogProps) {
   const [busy, setBusy] = useState(false)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const cancelButtonRef = useRef<HTMLButtonElement>(null)
 
-  useEffect(() => {
-    if (!request) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [request, busy, onClose])
+  useOverlayFocus({
+    open: Boolean(request),
+    containerRef: dialogRef,
+    trapFocus: true,
+    initialFocusRef: cancelButtonRef,
+    dismissible: !busy,
+    onEscape: onClose,
+  })
 
   if (!request) return null
 
@@ -41,6 +42,8 @@ export function ConfirmDialog({ request, onClose }: ConfirmDialogProps) {
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
@@ -87,6 +90,7 @@ export function ConfirmDialog({ request, onClose }: ConfirmDialogProps) {
 
         <div className="flex items-center justify-end gap-2.5 pt-2">
           <button
+            ref={cancelButtonRef}
             type="button"
             disabled={busy}
             onClick={onClose}
