@@ -54,6 +54,11 @@ flowchart LR
 
 ```bash
 cp config.example.yaml config.yaml
+mkdir -p data plugins
+# 仅限 Linux 宿主机绑定挂载：容器以非 root 用户 `gemmux`（UID 10001）运行
+sudo chown -R 10001:10001 ./data ./plugins
+sudo chown 10001:10001 ./config.yaml # WebUI 轮换密钥或保存配置时需要写权限
+
 docker run -d \
   --name gemmux \
   --restart unless-stopped \
@@ -82,11 +87,13 @@ services:
       TZ: America/Los_Angeles
 ```
 
+> **Linux 绑定挂载权限说明：** 官方镜像以非 root 用户 `gemmux`（UID `10001`）运行。在 Linux 宿主机使用绑定挂载时，请先创建 `./data` 与 `./plugins` 目录并授予 UID `10001` 所有权（`chown -R 10001:10001 ./data ./plugins`）；如需通过 WebUI 轮换密钥或保存设置，也请确保 `./config.yaml` 对 UID `10001` 可写。若将 `./config.yaml` 以只读方式挂载，请务必在启动容器前先替换 `gemmux-change-me`，因为首次登录强制轮换密钥会回写 `config.yaml`。（macOS / Windows 上的 Docker Desktop 会自动处理挂载权限。）
+
 ### 从源码编译零 CGO 单二进制
 
 ```bash
 # 1. 构建嵌入式 WebUI 控制台
-cd web && bun install && bun run build && cd ..
+cd web && bun install --frozen-lockfile && bun run build && cd ..
 
 # 2. 编译零 CGO 可执行文件（纯 Go + modernc.org/sqlite + wazero）
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gemmux ./cmd/gemmux
@@ -96,7 +103,7 @@ cp config.example.yaml config.yaml
 ./bin/gemmux --config config.yaml
 ```
 
-启动后访问 `http://127.0.0.1:8080/`，使用 `config.yaml` 中设置的 `server.admin_secret`（[`config.example.yaml`](./config.example.yaml) 默认值为 `gemmux-change-me`）登录控制台。
+启动后访问 `http://127.0.0.1:8080/`，使用 `config.yaml` 中设置的 `server.admin_secret`（[`config.example.yaml`](./config.example.yaml) 默认值为 `gemmux-change-me`；使用 `gemmux-change-me` 首次登录时会强制要求轮换为至少 8 位的新密钥）登录控制台。
 
 ### 10 秒接入 Google 官方 `gemini-api` CLI
 
