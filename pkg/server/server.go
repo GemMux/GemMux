@@ -258,6 +258,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 			Addr:              listenAddr,
 			Handler:           rootHandler,
 			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		},
 	}, nil
 }

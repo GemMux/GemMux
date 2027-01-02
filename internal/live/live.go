@@ -79,9 +79,11 @@ type Handler struct {
 
 	upgrader websocket.Upgrader
 
-	sessMu            sync.RWMutex
-	sessions          map[string]*activeSessionState
-	webrtcByInteract  map[string]string // interactionID -> sessionID (dedupes watchdogs)
+	sessMu           sync.RWMutex
+	sessions         map[string]*activeSessionState
+	webrtcByInteract map[string]string // interactionID -> sessionID (dedupes watchdogs)
+	activeWSGlobal   int
+	activeWSByToken  map[string]int
 
 	leaseMu    sync.RWMutex
 	authLeases map[string]*authTokenLease // auth_tokens/<hex> -> lease
@@ -132,16 +134,105 @@ func New(
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  32 * 1024,
 			WriteBufferSize: 32 * 1024,
-			CheckOrigin:     func(*http.Request) bool { return true },
 		},
 		sessions:         make(map[string]*activeSessionState),
 		webrtcByInteract: make(map[string]string),
+		activeWSByToken:  make(map[string]int),
 		authLeases:       make(map[string]*authTokenLease),
 		stopCh:           make(chan struct{}),
 	}
+	h.upgrader.CheckOrigin = h.checkOrigin
 	h.wg.Add(1)
 	go h.leaseSweeper()
 	return h
+}
+
+const (
+	defaultLiveSetupFrameLimitBytes      int64 = 64 << 10 // 64 KiB
+	defaultLiveDownstreamFrameLimitBytes int64 = 16 << 20 // 16 MiB
+	defaultLiveUpstreamFrameLimitBytes   int64 = 32 << 20 // 32 MiB
+	defaultLiveMaxActiveSessions               = 64
+	defaultLiveMaxTokenSessions                = 8
+)
+
+// checkOrigin allows requests without an Origin header (CLI / native SDKs) and
+// otherwise requires the Origin host to match r.Host or an entry in live.allowed_origins.
+func (h *Handler) checkOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if r.Host != "" && strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	cfg := h.currentConfig(nil)
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.Live.AllowedOrigins {
+		allowed := strings.TrimSpace(raw)
+		if allowed == "" {
+			continue
+		}
+		if strings.Contains(allowed, "://") {
+			au, aErr := url.Parse(allowed)
+			if aErr == nil && au.Host != "" &&
+				strings.EqualFold(u.Scheme, au.Scheme) &&
+				strings.EqualFold(u.Host, au.Host) {
+				return true
+			}
+			continue
+		}
+		if strings.EqualFold(u.Host, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) acquireWSSlot(cfg *config.Config, tokenID string) bool {
+	maxGlobal := defaultLiveMaxActiveSessions
+	maxPerToken := defaultLiveMaxTokenSessions
+	if cfg != nil {
+		if cfg.Live.MaxActiveSessions > 0 {
+			maxGlobal = cfg.Live.MaxActiveSessions
+		}
+		if cfg.Live.MaxTokenSessions > 0 {
+			maxPerToken = cfg.Live.MaxTokenSessions
+		}
+	}
+	h.sessMu.Lock()
+	defer h.sessMu.Unlock()
+	if h.activeWSGlobal >= maxGlobal {
+		return false
+	}
+	if tokenID != "" && h.activeWSByToken[tokenID] >= maxPerToken {
+		return false
+	}
+	h.activeWSGlobal++
+	if tokenID != "" {
+		h.activeWSByToken[tokenID]++
+	}
+	return true
+}
+
+func (h *Handler) releaseWSSlot(tokenID string) {
+	h.sessMu.Lock()
+	defer h.sessMu.Unlock()
+	if h.activeWSGlobal > 0 {
+		h.activeWSGlobal--
+	}
+	if tokenID != "" {
+		if cur := h.activeWSByToken[tokenID]; cur <= 1 {
+			delete(h.activeWSByToken, tokenID)
+		} else {
+			h.activeWSByToken[tokenID] = cur - 1
+		}
+	}
 }
 
 // Close cancels all active live sessions and WebRTC watchdogs and waits for goroutines to exit.
@@ -206,13 +297,42 @@ func (h *Handler) ResolveAuthToken(token string) (*authTokenLease, bool) {
 
 // HandleWebSocket upgrades and proxies both WSS /v1beta/interactions/live and BidiGenerateContent.
 func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, mode sdklive.Mode) {
+	cfg = h.currentConfig(cfg)
+
+	// Pre-upgrade model allowlist check when a model query parameter is provided.
+	if queryModel := strings.TrimSpace(r.URL.Query().Get("model")); queryModel != "" {
+		if _, err := h.catalog.ResolveModel(cfg, tok, queryModel); err != nil {
+			status := http.StatusForbidden
+			if errors.Is(err, catalog.ErrModelNotEnabled) {
+				status = http.StatusNotFound
+			}
+			writeJSONErr(w, status, err.Error())
+			return
+		}
+	}
+
+	var tokenID string
+	if tok != nil {
+		tokenID = tok.ID
+	}
+	if !h.acquireWSSlot(cfg, tokenID) {
+		writeJSONErr(w, http.StatusTooManyRequests, "active live websocket session limit exceeded")
+		return
+	}
+	defer h.releaseWSSlot(tokenID)
+
 	downConn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer downConn.Close()
 
-	// 1. Read the first setup JSON frame from downstream client to resolve model allowlist & backend.
+	// 1. Read the first setup JSON frame from downstream client under a strict setup cap.
+	setupLimit := defaultLiveSetupFrameLimitBytes
+	if cfg != nil && cfg.Live.MaxDownstreamFrameBytes > 0 && cfg.Live.MaxDownstreamFrameBytes < setupLimit {
+		setupLimit = cfg.Live.MaxDownstreamFrameBytes
+	}
+	downConn.SetReadLimit(setupLimit)
 	_ = downConn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	firstMsgType, firstFrame, err := downConn.ReadMessage()
 	if err != nil {
@@ -420,7 +540,20 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 		}
 	}()
 
-	// 5. Bidirectional zero-copy pumps (Client <-> Upstream).
+	// 5. Bidirectional zero-copy pumps (Client <-> Upstream) with bounded frame limits.
+	downLimit := defaultLiveDownstreamFrameLimitBytes
+	upLimit := defaultLiveUpstreamFrameLimitBytes
+	if cfg != nil {
+		if cfg.Live.MaxDownstreamFrameBytes > 0 {
+			downLimit = cfg.Live.MaxDownstreamFrameBytes
+		}
+		if cfg.Live.MaxUpstreamFrameBytes > 0 {
+			upLimit = cfg.Live.MaxUpstreamFrameBytes
+		}
+	}
+	downConn.SetReadLimit(downLimit)
+	upConn.SetReadLimit(upLimit)
+
 	// Closing both sockets on either pump's exit guarantees one-sided disconnects
 	// immediately unblock the peer ReadMessage and release leases without hanging.
 	var closeOnce sync.Once
