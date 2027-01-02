@@ -96,6 +96,7 @@ export default function App() {
   const [pricing, setPricing] = useState<PricingSpec[]>([])
   const [pricingSyncStatus, setPricingSyncStatus] = useState<PricingSyncStatus | null>(null)
   const [pricingSyncURL, setPricingSyncURL] = useState<string>('')
+  const [serverPriceSyncURL, setServerPriceSyncURL] = useState<string>('')
   const [syncingPricing, setSyncingPricing] = useState<boolean>(false)
   const [usage, setUsage] = useState<UsageLog[]>([])
   const [liveSessions, setLiveSessions] = useState<LiveSession[]>([])
@@ -179,6 +180,9 @@ export default function App() {
     setYamlLoading(false)
     setDashboard(null)
     setPricing([])
+    setPricingSyncStatus(null)
+    setPricingSyncURL('')
+    setServerPriceSyncURL('')
     setUsage([])
     setLiveSessions([])
     setFilesStatus(null)
@@ -351,8 +355,10 @@ export default function App() {
                   if (signal.aborted) break
                   setPricing(data.pricing)
                   if (data.sync_status) setPricingSyncStatus(data.sync_status)
-                  if (typeof data.price_sync_url === 'string') {
-                    setPricingSyncURL((prev) => prev || data.price_sync_url || '')
+                  const srvURL = typeof data.price_sync_url === 'string' ? data.price_sync_url : ''
+                  setServerPriceSyncURL(srvURL)
+                  if (srvURL) {
+                    setPricingSyncURL((prev) => prev || srvURL)
                   }
                   break
                 }
@@ -747,16 +753,63 @@ export default function App() {
     }
   }
 
-  const addModel = async (id: string, upstream: string) => {
-    if (!id.trim()) return
+  const addModel = async (
+    id: string,
+    upstream: string,
+    options?: { backends?: string[]; deposit_usd?: number | null },
+  ): Promise<boolean> => {
+    const trimmedID = id.trim()
+    if (!trimmedID) return false
+    try {
+      const payload: Record<string, unknown> = {
+        id: trimmedID,
+        upstream_model: (upstream || trimmedID).trim(),
+        enabled: true,
+      }
+      if (options && options.backends !== undefined) {
+        payload.backends = options.backends
+      }
+      if (options && options.deposit_usd !== undefined) {
+        payload.deposit_usd = options.deposit_usd
+      }
+      const res = await apiFetch('/api/admin/v1/models/upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = (await res.json()) as ModelsUpsertResponse
+      if (Array.isArray(data.models)) {
+        const nextModels = data.models
+        setCfg((prev) => (prev ? { ...prev, models: nextModels } : prev))
+        setDashboard((prev) => applyModelsToDashboard(prev, nextModels))
+      }
+      notify('success', `Onboarded model ${trimmedID}`)
+      return true
+    } catch (err) {
+      notify('error', `Model onboard failed: ${formatErrorMessage(err)}`)
+      return false
+    }
+  }
+
+  const updateModel = async (payload: {
+    id: string
+    upstream_model: string
+    enabled: boolean
+    backends: string[]
+    deposit_usd: number | null
+  }): Promise<boolean> => {
+    const trimmedID = payload.id.trim()
+    if (!trimmedID) return false
     try {
       const res = await apiFetch('/api/admin/v1/models/upsert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          id: id.trim(),
-          upstream_model: (upstream || id).trim(),
-          enabled: true,
+          id: trimmedID,
+          upstream_model: (payload.upstream_model || trimmedID).trim(),
+          enabled: payload.enabled,
+          backends: payload.backends,
+          deposit_usd: payload.deposit_usd,
         }),
       })
       const data = (await res.json()) as ModelsUpsertResponse
@@ -765,9 +818,32 @@ export default function App() {
         setCfg((prev) => (prev ? { ...prev, models: nextModels } : prev))
         setDashboard((prev) => applyModelsToDashboard(prev, nextModels))
       }
-      notify('success', `Onboarded model ${id.trim()}`)
+      notify('success', `Updated model ${trimmedID}`)
+      return true
     } catch (err) {
-      notify('error', `Model onboard failed: ${formatErrorMessage(err)}`)
+      notify('error', `Model update failed: ${formatErrorMessage(err)}`)
+      return false
+    }
+  }
+
+  const deleteModel = async (id: string): Promise<boolean> => {
+    const trimmedID = id.trim()
+    if (!trimmedID) return false
+    try {
+      const res = await apiFetch(`/api/admin/v1/models/${encodeURIComponent(trimmedID)}`, {
+        method: 'DELETE',
+      })
+      const data = (await res.json()) as ModelsUpsertResponse
+      if (Array.isArray(data.models)) {
+        const nextModels = data.models
+        setCfg((prev) => (prev ? { ...prev, models: nextModels } : prev))
+        setDashboard((prev) => applyModelsToDashboard(prev, nextModels))
+      }
+      notify('success', `Deleted model ${trimmedID}`)
+      return true
+    } catch (err) {
+      notify('error', `Model delete failed: ${formatErrorMessage(err)}`)
+      return false
     }
   }
 
@@ -1749,11 +1825,15 @@ export default function App() {
             pricing={pricing}
             pricingSyncStatus={pricingSyncStatus}
             pricingSyncURL={pricingSyncURL}
+            serverPriceSyncURL={serverPriceSyncURL}
             onChangePricingSyncURL={setPricingSyncURL}
             syncingPricing={syncingPricing}
             onSyncRemotePricing={() => void syncRemotePricing()}
             onAddModel={addModel}
+            onUpdateModel={updateModel}
+            onDeleteModel={deleteModel}
             onToggleModel={toggleModel}
+            onRequestConfirm={setConfirmReq}
           />
         )}
 
