@@ -530,3 +530,261 @@ func TestGatewayPanicInHandleSuccessResponseReleasesLease(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayIgnoresSpoofedClientServiceTierOnInteractiveRoutes(t *testing.T) {
+	var lastGotBody []byte
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastGotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1beta/openai/"):
+			_, _ = w.Write([]byte(`{"id":"oa-1","model":"gemini-4-neon","usage":{"prompt_tokens":1000000,"completion_tokens":0}}`))
+		case r.URL.Path == "/v1beta/interactions":
+			_, _ = w.Write([]byte(`{"id":"v1_int_1","status":"completed","usage":{"total_input_tokens":1000000,"total_output_tokens":0}}`))
+		default:
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1000000,"candidatesTokenCount":0}}`))
+		}
+	}))
+	defer mock.Close()
+
+	gw, led, _ := setupTestGateway(t, mock.URL)
+
+	// gemini-4-neon standard input rate is $3.00 / 1M tokens = 3_000_000 microUSD.
+	const wantStandardMicro int64 = 3_000_000
+
+	for _, spoofedTier := range []string{"flex", "batch"} {
+		routes := []struct {
+			name      string
+			path      string
+			body      string
+			checkFast bool
+		}{
+			{
+				name: "openai_chat_completions",
+				path: "/v1/chat/completions",
+				body: `{"model":"gemini-4-neon","service_tier":"` + spoofedTier + `","messages":[{"role":"user","content":"hi"}]}`,
+			},
+			{
+				name: "openai_embeddings",
+				path: "/v1/embeddings",
+				body: `{"model":"gemini-4-neon","service_tier":"` + spoofedTier + `","input":"hi"}`,
+			},
+			{
+				name: "openai_images",
+				path: "/v1/images/generations",
+				body: `{"model":"gemini-4-neon","service_tier":"` + spoofedTier + `","prompt":"cat"}`,
+			},
+			{
+				name: "openai_responses",
+				path: "/v1/responses",
+				body: `{"model":"gemini-4-neon","service_tier":"` + spoofedTier + `","input":"hi"}`,
+			},
+			{
+				name: "native_interactions",
+				path: "/v1beta/interactions",
+				body: `{"model":"gemini-4-neon","service_tier":"` + spoofedTier + `","input":"hi"}`,
+			},
+			{
+				name:      "native_gemini_generate_content",
+				path:      "/v1beta/models/gemini-4-neon:generateContent",
+				body:      "{\n  \"service_tier\": \"" + spoofedTier + "\",  \"contents\": [{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]\n}",
+				checkFast: true,
+			},
+		}
+
+		for _, tc := range routes {
+			t.Run(tc.name+"_"+spoofedTier, func(t *testing.T) {
+				rawIn := []byte(tc.body)
+				req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(rawIn))
+				req.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+				rec := httptest.NewRecorder()
+				gw.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+				}
+				if tc.checkFast && !bytes.Equal(lastGotBody, rawIn) {
+					t.Fatalf("native Gemini fast-path mutated request body!\ngot:  %s\nwant: %s", lastGotBody, rawIn)
+				}
+				entries, err := led.RecentUsage(1)
+				if err != nil || len(entries) == 0 {
+					t.Fatalf("expected recent usage entry, got len=%d err=%v", len(entries), err)
+				}
+				if entries[0].CostMicroUSD != wantStandardMicro {
+					t.Fatalf("route %s with spoofed %q settled cost %d microUSD, want standard %d", tc.path, spoofedTier, entries[0].CostMicroUSD, wantStandardMicro)
+				}
+				if entries[0].ServiceTier != "standard" {
+					t.Fatalf("route %s with spoofed %q settled tier %q, want %q", tc.path, spoofedTier, entries[0].ServiceTier, "standard")
+				}
+			})
+		}
+	}
+}
+
+func TestGatewayAuthoritativeUpstreamTrafficTypeAndSSE(t *testing.T) {
+	var upstreamResp string
+	var isSSE bool
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isSSE {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(upstreamResp))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(upstreamResp))
+	}))
+	defer mock.Close()
+
+	gw, led, _ := setupTestGateway(t, mock.URL)
+
+	cases := []struct {
+		name           string
+		path           string
+		priorityHeader string
+		sse            bool
+		respBody       string
+		wantTier       string
+		wantCostMicro  int64
+	}{
+		{
+			name:          "non_stream_on_demand_priority_overrides_spoofed_flex",
+			path:          "/v1beta/models/gemini-4-neon:generateContent",
+			respBody:      `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1000000,"candidatesTokenCount":0,"trafficType":"ON_DEMAND_PRIORITY"}}`,
+			wantTier:      "ON_DEMAND_PRIORITY",
+			wantCostMicro: 5_400_000,
+		},
+		{
+			name:          "non_stream_on_demand_flex",
+			path:          "/v1beta/models/gemini-4-neon:generateContent",
+			respBody:      `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1000000,"candidatesTokenCount":0,"trafficType":"ON_DEMAND_FLEX"}}`,
+			wantTier:      "ON_DEMAND_FLEX",
+			wantCostMicro: 1_500_000,
+		},
+		{
+			name:           "non_stream_on_demand_overrides_priority_header",
+			path:           "/v1beta/models/gemini-4-neon:generateContent",
+			priorityHeader: "priority",
+			respBody:       `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1000000,"candidatesTokenCount":0,"trafficType":"ON_DEMAND"}}`,
+			wantTier:       "ON_DEMAND",
+			wantCostMicro:  3_000_000,
+		},
+		{
+			name: "sse_trailing_on_demand_priority",
+			path: "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+			sse:  true,
+			respBody: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hel\"}]}}]}\n\n" +
+				"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"lo\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000000,\"candidatesTokenCount\":0,\"trafficType\":\"ON_DEMAND_PRIORITY\"}}\n\n",
+			wantTier:      "ON_DEMAND_PRIORITY",
+			wantCostMicro: 5_400_000,
+		},
+		{
+			name: "sse_trailing_on_demand_flex",
+			path: "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+			sse:  true,
+			respBody: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hel\"}]}}]}\n\n" +
+				"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"lo\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000000,\"candidatesTokenCount\":0,\"trafficType\":\"ON_DEMAND_FLEX\"}}\n\n",
+			wantTier:      "ON_DEMAND_FLEX",
+			wantCostMicro: 1_500_000,
+		},
+		{
+			name:           "sse_earlier_traffic_type_not_clobbered_by_later_chunk_or_fallback",
+			path:           "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+			priorityHeader: "priority",
+			sse:            true,
+			respBody: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a\"}]}}],\"usageMetadata\":{\"promptTokenCount\":500000,\"trafficType\":\"ON_DEMAND_FLEX\"}}\n\n" +
+				"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000000,\"candidatesTokenCount\":0}}\n\n",
+			wantTier:      "ON_DEMAND_FLEX",
+			wantCostMicro: 1_500_000,
+		},
+		{
+			name: "sse_without_traffic_type_defaults_to_standard",
+			path: "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+			sse:  true,
+			respBody: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000000,\"candidatesTokenCount\":0}}\n\n",
+			wantTier:      "standard",
+			wantCostMicro: 3_000_000,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isSSE = tc.sse
+			upstreamResp = tc.respBody
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader([]byte(`{"service_tier":"flex","contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)))
+			req.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+			if tc.priorityHeader != "" {
+				req.Header.Set("X-Vertex-AI-LLM-Shared-Request-Type", tc.priorityHeader)
+			}
+			rec := httptest.NewRecorder()
+			gw.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			entries, err := led.RecentUsage(1)
+			if err != nil || len(entries) == 0 {
+				t.Fatalf("expected recent usage entry, got len=%d err=%v", len(entries), err)
+			}
+			if entries[0].ServiceTier != tc.wantTier {
+				t.Fatalf("settled tier = %q, want %q", entries[0].ServiceTier, tc.wantTier)
+			}
+			if entries[0].CostMicroUSD != tc.wantCostMicro {
+				t.Fatalf("settled cost = %d microUSD, want %d", entries[0].CostMicroUSD, tc.wantCostMicro)
+			}
+		})
+	}
+}
+
+func TestGatewayLegitimateBatchRoutesReceiveFlexDiscount(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"batches/b-1","usageMetadata":{"promptTokenCount":1000000,"candidatesTokenCount":0}}`))
+	}))
+	defer mock.Close()
+
+	gw, led, _ := setupTestGateway(t, mock.URL)
+
+	routes := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "batches_collection_create",
+			path: "/v1beta/batches",
+			body: `{"model":"gemini-4-neon","input_config":{}}`,
+		},
+		{
+			name: "batch_generate_content_action",
+			path: "/v1beta/models/gemini-4-neon:batchGenerateContent",
+			body: `{"batch":{"input_config":{}}}`,
+		},
+		{
+			name: "async_batch_embed_content_action",
+			path: "/v1beta/models/gemini-4-neon:asyncBatchEmbedContent",
+			body: `{"batch":{"input_config":{}}}`,
+		},
+	}
+
+	for _, tc := range routes {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader([]byte(tc.body)))
+			req.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+			rec := httptest.NewRecorder()
+			gw.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			entries, err := led.RecentUsage(1)
+			if err != nil || len(entries) == 0 {
+				t.Fatalf("expected recent usage entry, got len=%d err=%v", len(entries), err)
+			}
+			if entries[0].ServiceTier != "batch" {
+				t.Fatalf("settled tier = %q, want %q", entries[0].ServiceTier, "batch")
+			}
+			// gemini-4-neon FlexMult = 0.5 -> $1.50 = 1_500_000 microUSD.
+			if entries[0].CostMicroUSD != 1_500_000 {
+				t.Fatalf("settled cost = %d microUSD, want 1_500_000", entries[0].CostMicroUSD)
+			}
+		})
+	}
+}
