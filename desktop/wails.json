@@ -13,7 +13,7 @@
   },
   "info": {
     "productName": "GemMux",
-    "productVersion": "0.4.0",
+    "productVersion": "0.4.1",
     "copyright": "Apache-2.0 License",
     "comments": "Unified multi-protocol, bill-shock-proof gateway for Google AI Studio and Google Cloud Gemini Platform (Vertex AI)"
   }

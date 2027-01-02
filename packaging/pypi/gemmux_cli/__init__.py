@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
-VERSION = os.environ.get("GEMMUX_VERSION", "0.4.0").strip()
+VERSION = os.environ.get("GEMMUX_VERSION", "0.4.1").strip()
 REPO = "GemMux/GemMux"
 
 

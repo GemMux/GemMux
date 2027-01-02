@@ -139,7 +139,7 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	// Idempotent schema upgrade for pre-v0.5.0 databases lacking token_id.
+	// Idempotent schema upgrade for pre-v0.4.1 databases lacking token_id.
 	_, _ = s.db.Exec(`ALTER TABLE resource_affinity ADD COLUMN token_id TEXT NOT NULL DEFAULT ''`)
 	return nil
 }

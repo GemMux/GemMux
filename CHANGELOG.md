@@ -5,6 +5,43 @@ All notable changes to **GemMux** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2027-01-02
+
+### Added
+
+- **Console v2 Modular WebUI & First-Login Forced Secret Rotation**:
+  - Modularized the embedded WebUI console into 7 dedicated operational views (`Overview`, `Live & Files`, `Upstreams`, `Models & Pricing`, `Client Tokens`, `Plugins & CLI`, `config.yaml`) with Light/Dark themes, zero-FOWT bootstrap, collapsible 240px navigation sidebar, WCAG 2.2 AA contrast, zero-dependency overlay focus traps, LIFO Escape stack, and keyboard-accessible table row controls (#24).
+  - Added a standalone non-dismissible first-login rotation gate (`ForceChangeSecretModal`) backed by `GET /api/admin/v1/auth/status` and `POST /api/admin/v1/auth/change-secret` with **Generate Strong Secret** (32-char CSPRNG), Show/Hide, and Copy controls—enforced by a backend HTTP `403` gate that blocks all other `/api/admin/v1/*` routes until `gemmux-change-me` is rotated.
+  - Replaced inline upstream forms with a unified slide-over `ChannelEditorDrawer` featuring dirty-draft confirmation guards, auto-invalidating probe bars, AI Studio budget controls, and structured Google Cloud Gemini Platform (Vertex AI) Service Account JSON validation tabs (#28).
+  - Added safe field-preserving model CRUD (`POST /api/admin/v1/models/upsert`, `DELETE /api/admin/v1/models/{id}`), inline allowlist editing, confirmed deletion, pricing catalog search, cache/free-tier indicators, and 1-click model onboarding (#29).
+  - Added an interactive `PluginPermissionModal` (least-privilege outbound host toggles with strict hostname/SSRF validation), `PluginDiagnosticsDrawer`, and server-cached unified installed/registry plugin state synchronization (#30).
+  - Scoped Console v2 resource loaders per tab with direct mutation patching, `AbortController` request cancellation, and visibility-aware overview polling to eliminate unnecessary SQLite contention (#25).
+
+### Security & Hardening
+
+- **Authoritative Billing & Parameter Governance**:
+  - Eliminated client `service_tier` billing spoofing by settling from authoritative upstream `usageMetadata.trafficType`, mapping Vertex AI `ON_DEMAND_PRIORITY` / `ON_DEMAND_FLEX`, and gating batch discounts to batch routes (#20).
+  - Rejected duplicate JSON keys during `override.Apply` (preserving the Zero-Parse Fast-Path when no overrides are configured) and made override failures fail closed with HTTP `400` (#21).
+- **Multi-Tenant Isolation & Control-Plane Hardening**:
+  - Enforced strict fail-closed tenant ownership (`token_id`) across `cachedContent` normalization, stateful subroutes, virtual Files (resolving single-connection SQLite eviction deadlocks), and WebRTC auth tokens; required non-empty unique `ClientToken.ID` in config validation (#26).
+  - Hardened `/api/admin/v1/*` with fail-closed empty `admin_secret` (`401`), per-IP brute-force rate limiting (`429`), same-origin CSRF protection (`403`), `64 KiB` regular-file caps on `file://` secrets, `${ENV_VAR}`-only `AIStudio.BaseURL` expansion with redaction, and draft probe location/proxy-swap credential protection.
+  - Extracted shared `proxy.CopyForwardHeaders` across AI Studio and Vertex AI transports to strip `Cookie`, `X-Admin-Secret`, `X-Goog-User-Project`, forwarding-chain headers, and RFC 9110 `Connection`-nominated headers (#22).
+  - Hardened local CLI injector (`internal/desktop`) with strict Codex TOML basic-string escaping, control-character and symlink rejection, `0700` directory permissions, and direct loopback-only enforcement on `/desktop/inject` and `/desktop/restore`.
+- **Bounded Streaming, WebRTC & WASM Sandbox Protections**:
+  - Enforced pre-flight `Ledger.Reserve` and live budget lookups on WebRTC auth-token minting and SDP signaling, paired with WebRTC watchdog deduplication, graceful `Close()`, and lease sweeping (#23).
+  - Added Live WebSocket Origin validation (`live.allowed_origins` + same-host + non-browser CLI), frame read limits, global/per-token session caps, pre-upgrade model allowlist checks, Audio multipart field/unknown-part caps with immediate staged-file cleanup, Files resumable session/in-flight byte accounting (`server.public_base_url` / `trust_proxy_headers`), and HTTP `IdleTimeout: 60s` (#27).
+  - Bounded `wazero` plugin stdout/stderr buffers, added a 16-worker usage hook semaphore, enforced HTTPS + SSRF-safe dialing on `env.gemmux_http_call` and registry fetches, and made `config.yaml` authoritative for `allow_http`.
+- **Supply Chain & Container Hardening**:
+  - Switched the production Docker image to non-root user `gemmux` (`UID 10001`) with `bun install --frozen-lockfile`, documented Linux bind-mount permissions in bilingual READMEs & `config.example.yaml` (#18), scoped `release.yml` `contents: write` exclusively to the final release job, and hardened npm/PyPI launcher wrappers.
+
+### Changed
+
+- **Ecosystem & Toolchain Upgrades**:
+  - Upgraded [`github.com/gemmux/gemmux-sdk`](https://github.com/GemMux/gemmux-sdk) to **`v1.0.3`** (byte-span `EnsureVertexContentRoles` and `RewriteVirtualFileURIs` splicers preserving Gemini 4 implicit prefix caches, per-call URI memoization, escaped-URI detection, authoritative MIME enforcement, tool/schema pruning, `TapServerFrame` media fast-path, strict `DetectMode` boundaries, and strict URL/resumable validation).
+  - Upgraded [`github.com/gemmux/cpa-translator`](https://github.com/GemMux/cpa-translator) to **`v0.1.3`** (eliminating 20+ transitive `gin` dependencies, pruning unused legacy plugin/catalog fetchers, adding `ojson` object-key escaping OOM/injection guards, bounded cache memory caps, and Gemini/Interactions streaming & non-streaming fidelity fixes).
+  - Upgraded Go toolchain to `1.26.12`, `github.com/tidwall/sjson` to `v1.2.13` (#15), Wails desktop to `v2.17.7` (#16, synced in `release.yml`), Vite to `8.4.6`, and TypeScript to `7.1.2` (#17, with `vite/client` ambient types in #19).
+  - Standardized UI, desktop metadata, and documentation branding on **Google Cloud Gemini Platform (Vertex AI)** and migrated the repository workflow to `develop` + `main` with `pull_request`-based `main-pr-guard.yml`.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

@@ -10,7 +10,7 @@ RUN bun run build
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.4.0
+ARG VERSION=0.4.1
 ARG COMMIT=none
 ARG BUILD_DATE=unknown
 WORKDIR /src
