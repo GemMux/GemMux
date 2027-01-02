@@ -35,6 +35,28 @@ import {
   type WASMPlugin,
 } from './types'
 import { copyToClipboard, formatErrorMessage, isRedactedSecret, useTheme } from './lib/format'
+import {
+  ResourceAbortRegistry,
+  applyModelsToDashboard,
+  applyTokensToDashboard,
+  fetchConfig,
+  fetchConfigYAML,
+  fetchDashboard,
+  fetchDesktopClients,
+  fetchFilesStatus,
+  fetchLiveSessions,
+  fetchPlugins,
+  fetchPricing,
+  fetchUsage,
+  getTabResources,
+  isAbortError,
+  upsertDesktopClient,
+  type AdminResourceKey,
+  type ChangeSecretResponse,
+  type ModelsUpsertResponse,
+  type PluginsMutationResponse,
+  type PricingSyncResponse,
+} from './lib/adminApi'
 import { Shell } from './components/Shell'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import { ForceChangeSecretModal } from './components/ForceChangeSecretModal'
@@ -120,6 +142,10 @@ export default function App() {
   usageBeforeIDRef.current = usageBeforeID
   const overviewPollInFlightRef = useRef<boolean>(false)
   const usageQueryInitializedRef = useRef<boolean>(false)
+  const lastFetchedUsagePathRef = useRef<string>('')
+  const lastLoadedTabRef = useRef<Tab | null>(null)
+  const globalLoadingCountRef = useRef<number>(0)
+  const abortRegistryRef = useRef<ResourceAbortRegistry>(new ResourceAbortRegistry())
   const toastTimerRef = useRef<number | null>(null)
 
   const yamlDirty = tab === 'yaml' && !yamlLoading && yamlText !== savedYamlText
@@ -139,6 +165,7 @@ export default function App() {
   }, [])
 
   const clearSession = useCallback(() => {
+    abortRegistryRef.current.abortAll()
     sessionStorage.removeItem(ADMIN_SECRET_STORAGE_KEY)
     localStorage.removeItem(ADMIN_SECRET_STORAGE_KEY)
     setAuthed(false)
@@ -148,6 +175,7 @@ export default function App() {
     setYamlText('')
     setSavedYamlText('')
     setYamlError('')
+    setYamlLoading(false)
     setDashboard(null)
     setPricing([])
     setUsage([])
@@ -170,8 +198,18 @@ export default function App() {
     setUsageBeforeID(null)
     setUsageCursorStack([])
     setUsageNextBeforeID(null)
+    setUsageLoading(false)
     setSelectedUsage(null)
     usageQueryInitializedRef.current = false
+    lastFetchedUsagePathRef.current = ''
+    lastLoadedTabRef.current = null
+  }, [])
+
+  useEffect(() => {
+    const registry = abortRegistryRef.current
+    return () => {
+      registry.abortAll()
+    }
   }, [])
 
   const apiFetch = useCallback(
@@ -179,7 +217,7 @@ export default function App() {
       const s = overrideSecret ?? secret
       const headers = new Headers(init?.headers || {})
       if (s) headers.set('X-Admin-Secret', s)
-      const res = await fetch(path, { ...init, headers })
+      const res = await fetch(path, { ...init, headers, signal: init?.signal })
       if (res.status === 401) {
         clearSession()
         throw new Error('Admin secret rejected (401)')
@@ -195,126 +233,245 @@ export default function App() {
 
   const fetchUsagePage = useCallback(
     async (filters: UsageFilters, beforeID: number | null, overrideSecret?: string) => {
+      const signal = abortRegistryRef.current.nextSignal('usage')
+      lastFetchedUsagePathRef.current = buildUsagePath(filters, beforeID)
       setUsageLoading(true)
       try {
-        const res = await apiFetch(buildUsagePath(filters, beforeID), undefined, overrideSecret)
-        const uJson = await res.json()
-        setUsage(uJson.logs || [])
-        setUsageNextBeforeID(
-          typeof uJson.next_before_id === 'number' && uJson.next_before_id > 0
-            ? uJson.next_before_id
-            : null,
-        )
+        const uJson = await fetchUsage(apiFetch, filters, beforeID, { signal, overrideSecret })
+        if (signal.aborted) return
+        setUsage(uJson.logs)
+        setUsageNextBeforeID(uJson.next_before_id)
+        usageQueryInitializedRef.current = true
       } catch (err) {
+        if (isAbortError(err) || signal.aborted) return
         notify('error', `Failed to load usage logs: ${formatErrorMessage(err)}`)
       } finally {
-        setUsageLoading(false)
+        if (abortRegistryRef.current.isCurrent('usage', signal)) {
+          setUsageLoading(false)
+        }
       }
     },
     [apiFetch, notify],
   )
 
+  const loadYAML = useCallback(
+    async (
+      overrideSecret?: string,
+      options?: { throwOnError?: boolean; notifyOnError?: boolean },
+    ): Promise<AbortSignal> => {
+      const signal = abortRegistryRef.current.nextSignal('yaml')
+      setYamlLoading(true)
+      setYamlError('')
+      try {
+        const text = await fetchConfigYAML(apiFetch, { signal, overrideSecret })
+        if (signal.aborted) return signal
+        setYamlText(text)
+        setSavedYamlText(text)
+      } catch (err) {
+        if (isAbortError(err) || signal.aborted) return signal
+        const msg = formatErrorMessage(err)
+        setYamlError(`Failed to load config.yaml: ${msg}`)
+        if (options?.notifyOnError ?? true) {
+          notify('error', `Failed to load config.yaml: ${msg}`)
+        }
+        if (options?.throwOnError) {
+          throw err
+        }
+      } finally {
+        if (abortRegistryRef.current.isCurrent('yaml', signal)) {
+          setYamlLoading(false)
+        }
+      }
+      return signal
+    },
+    [apiFetch, notify],
+  )
+
+  const loadResources = useCallback(
+    async (
+      resources: readonly AdminResourceKey[],
+      options?: {
+        overrideSecret?: string
+        showGlobalLoading?: boolean
+        notifyErrors?: boolean
+      },
+    ): Promise<{ aborted: boolean }> => {
+      const showGlobalLoading = options?.showGlobalLoading ?? true
+      const notifyErrors = options?.notifyErrors ?? true
+      const overrideSecret = options?.overrideSecret
+
+      if (showGlobalLoading) {
+        globalLoadingCountRef.current += 1
+        setLoading(true)
+      }
+
+      const signals = new Map<AdminResourceKey, AbortSignal>()
+      try {
+        await Promise.all(
+          resources.map(async (key) => {
+            if (key === 'yaml') {
+              const signal = await loadYAML(overrideSecret, {
+                throwOnError: true,
+                notifyOnError: false,
+              })
+              signals.set('yaml', signal)
+              return
+            }
+
+            const signal = abortRegistryRef.current.nextSignal(key)
+            signals.set(key, signal)
+
+            try {
+              switch (key) {
+                case 'dashboard': {
+                  const data = await fetchDashboard(apiFetch, { signal, overrideSecret })
+                  if (!signal.aborted) setDashboard(data)
+                  break
+                }
+                case 'config': {
+                  const data = await fetchConfig(apiFetch, { signal, overrideSecret })
+                  if (!signal.aborted) setCfg(data)
+                  break
+                }
+                case 'pricing': {
+                  const data = await fetchPricing(apiFetch, { signal, overrideSecret })
+                  if (signal.aborted) break
+                  setPricing(data.pricing)
+                  if (data.sync_status) setPricingSyncStatus(data.sync_status)
+                  if (typeof data.price_sync_url === 'string') {
+                    setPricingSyncURL((prev) => prev || data.price_sync_url || '')
+                  }
+                  break
+                }
+                case 'usage': {
+                  const filters = usageFiltersRef.current
+                  const beforeID = usageBeforeIDRef.current
+                  lastFetchedUsagePathRef.current = buildUsagePath(filters, beforeID)
+                  const data = await fetchUsage(apiFetch, filters, beforeID, {
+                    signal,
+                    overrideSecret,
+                  })
+                  if (signal.aborted) break
+                  setUsage(data.logs)
+                  setUsageNextBeforeID(data.next_before_id)
+                  usageQueryInitializedRef.current = true
+                  break
+                }
+                case 'live': {
+                  const sessions = await fetchLiveSessions(apiFetch, { signal, overrideSecret })
+                  if (!signal.aborted) setLiveSessions(sessions)
+                  break
+                }
+                case 'files': {
+                  const status = await fetchFilesStatus(apiFetch, { signal, overrideSecret })
+                  if (!signal.aborted) setFilesStatus(status)
+                  break
+                }
+                case 'plugins': {
+                  const plugins = await fetchPlugins(apiFetch, { signal, overrideSecret })
+                  if (!signal.aborted) setWasmPlugins(plugins)
+                  break
+                }
+                case 'desktopClients': {
+                  const clients = await fetchDesktopClients(apiFetch, { signal, overrideSecret })
+                  if (!signal.aborted) setDesktopClients(clients)
+                  break
+                }
+              }
+            } catch (err) {
+              if (isAbortError(err) || signal.aborted) return
+              throw err
+            }
+          }),
+        )
+
+        const allAborted =
+          signals.size > 0 && Array.from(signals.values()).every((sig) => sig.aborted)
+        return { aborted: allAborted }
+      } catch (err) {
+        if (isAbortError(err)) return { aborted: true }
+        const msg = formatErrorMessage(err)
+        if (notifyErrors) {
+          notify('error', `Refresh failed: ${msg}`)
+        }
+        throw err
+      } finally {
+        if (showGlobalLoading) {
+          globalLoadingCountRef.current = Math.max(0, globalLoadingCountRef.current - 1)
+          setLoading(globalLoadingCountRef.current > 0)
+        }
+      }
+    },
+    [apiFetch, loadYAML, notify],
+  )
+
+  const bootstrapSession = useCallback(
+    async (activeTab: Tab, overrideSecret?: string) => {
+      const resources = getTabResources(activeTab, { includeDashboard: true })
+      try {
+        const { aborted } = await loadResources(resources, {
+          overrideSecret,
+          showGlobalLoading: true,
+          notifyErrors: false,
+        })
+        if (aborted) return
+        lastLoadedTabRef.current = activeTab
+        setAuthed(true)
+        setAuthError('')
+      } catch (err) {
+        if (isAbortError(err)) return
+        const msg = formatErrorMessage(err)
+        setAuthError(msg)
+      }
+    },
+    [loadResources],
+  )
+
+  const refreshActiveTab = useCallback(
+    async (activeTab: Tab) => {
+      lastLoadedTabRef.current = activeTab
+      const resources = getTabResources(activeTab)
+      try {
+        await loadResources(resources, { showGlobalLoading: true, notifyErrors: true })
+      } catch {
+        // Error toast already emitted by loadResources
+      }
+    },
+    [loadResources],
+  )
+
   const refreshOverview = useCallback(async () => {
-    if (overviewPollInFlightRef.current) return
+    if (document.hidden || overviewPollInFlightRef.current) return
     overviewPollInFlightRef.current = true
+    const dashSignal = abortRegistryRef.current.nextSignal('dashboard')
+    const usageSignal = abortRegistryRef.current.nextSignal('usage')
+    const filters = usageFiltersRef.current
+    const beforeID = usageBeforeIDRef.current
+    lastFetchedUsagePathRef.current = buildUsagePath(filters, beforeID)
     try {
       const [dRes, uRes] = await Promise.all([
-        apiFetch('/api/admin/v1/dashboard'),
-        apiFetch(buildUsagePath(usageFiltersRef.current, usageBeforeIDRef.current)),
+        fetchDashboard(apiFetch, { signal: dashSignal }),
+        fetchUsage(apiFetch, filters, beforeID, { signal: usageSignal }),
       ])
-      setDashboard(await dRes.json())
-      const uJson = await uRes.json()
-      setUsage(uJson.logs || [])
-      setUsageNextBeforeID(
-        typeof uJson.next_before_id === 'number' && uJson.next_before_id > 0
-          ? uJson.next_before_id
-          : null,
-      )
+      if (!dashSignal.aborted) {
+        setDashboard(dRes)
+      }
+      if (!usageSignal.aborted) {
+        setUsage(uRes.logs)
+        setUsageNextBeforeID(uRes.next_before_id)
+      }
     } catch (err) {
+      if (isAbortError(err) || dashSignal.aborted || usageSignal.aborted) return
       notify('error', `Auto-refresh failed: ${formatErrorMessage(err)}`)
     } finally {
       overviewPollInFlightRef.current = false
     }
   }, [apiFetch, notify])
 
-  const refreshAll = useCallback(
-    async (overrideSecret?: string) => {
-      setLoading(true)
-      try {
-        const [dRes, cRes, pRes, uRes, lRes, fRes, wRes, cliRes] = await Promise.all([
-          apiFetch('/api/admin/v1/dashboard', undefined, overrideSecret),
-          apiFetch('/api/admin/v1/config', undefined, overrideSecret),
-          apiFetch('/api/admin/v1/pricing', undefined, overrideSecret),
-          apiFetch(
-            buildUsagePath(usageFiltersRef.current, usageBeforeIDRef.current),
-            undefined,
-            overrideSecret,
-          ),
-          apiFetch('/api/admin/v1/live', undefined, overrideSecret),
-          apiFetch('/api/admin/v1/files', undefined, overrideSecret),
-          apiFetch('/api/admin/v1/plugins', undefined, overrideSecret),
-          apiFetch('/api/admin/v1/desktop/clients', undefined, overrideSecret),
-        ])
-        setDashboard(await dRes.json())
-        setCfg(await cRes.json())
-        const pJson = await pRes.json()
-        setPricing(pJson.pricing || [])
-        if (pJson.sync_status) setPricingSyncStatus(pJson.sync_status)
-        if (typeof pJson.price_sync_url === 'string') {
-          setPricingSyncURL((prev) => prev || pJson.price_sync_url)
-        }
-        const uJson = await uRes.json()
-        setUsage(uJson.logs || [])
-        setUsageNextBeforeID(
-          typeof uJson.next_before_id === 'number' && uJson.next_before_id > 0
-            ? uJson.next_before_id
-            : null,
-        )
-        const lJson = await lRes.json()
-        setLiveSessions(lJson.sessions || [])
-        setFilesStatus(await fRes.json())
-        const wJson = await wRes.json()
-        setWasmPlugins(wJson.plugins || [])
-        const cliJson = await cliRes.json()
-        setDesktopClients(cliJson.clients || [])
-        setAuthed(true)
-        setAuthError('')
-        usageQueryInitializedRef.current = true
-      } catch (err) {
-        const msg = formatErrorMessage(err)
-        if (!authed) {
-          setAuthError(msg)
-        } else {
-          notify('error', `Refresh failed: ${msg}`)
-        }
-      } finally {
-        setLoading(false)
-      }
-    },
-    [apiFetch, authed, notify],
-  )
-
-  const loadYAML = useCallback(async () => {
-    setYamlLoading(true)
-    setYamlError('')
-    try {
-      const res = await apiFetch('/api/admin/v1/config/yaml')
-      const text = await res.text()
-      setYamlText(text)
-      setSavedYamlText(text)
-    } catch (err) {
-      const msg = formatErrorMessage(err)
-      setYamlError(`Failed to load config.yaml: ${msg}`)
-      notify('error', `Failed to load config.yaml: ${msg}`)
-    } finally {
-      setYamlLoading(false)
-    }
-  }, [apiFetch, notify])
-
   // Initial login check if secret is in sessionStorage
   useEffect(() => {
     if (secret) {
-      void refreshAll(secret)
+      void bootstrapSession(tab, secret)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -324,16 +481,19 @@ export default function App() {
     writeURLState({ tab, scopeView, usageFilters })
   }, [tab, scopeView, usageFilters])
 
-  // Load YAML when entering yaml tab
+  // Lazy-load resources when switching tabs and cancel/clear YAML when leaving yaml tab
   useEffect(() => {
-    if (authed && tab === 'yaml') {
-      void loadYAML()
-    } else if (tab !== 'yaml') {
+    if (tab !== 'yaml') {
+      abortRegistryRef.current.abort('yaml')
       setYamlText('')
       setSavedYamlText('')
       setYamlError('')
+      setYamlLoading(false)
     }
-  }, [authed, tab, loadYAML])
+    if (!authed) return
+    if (lastLoadedTabRef.current === tab) return
+    void refreshActiveTab(tab)
+  }, [authed, tab, refreshActiveTab])
 
   // Guard browser unload when YAML has unsaved edits
   useEffect(() => {
@@ -361,17 +521,50 @@ export default function App() {
 
   // Fetch usage logs on filter or pagination change
   useEffect(() => {
-    if (!authed || !usageQueryInitializedRef.current) return
+    if (!authed || tab !== 'overview' || !usageQueryInitializedRef.current) return
+    const nextPath = buildUsagePath(usageFilters, usageBeforeID)
+    if (nextPath === lastFetchedUsagePathRef.current) return
     void fetchUsagePage(usageFilters, usageBeforeID)
-  }, [authed, usageFilters, usageBeforeID, fetchUsagePage])
+  }, [authed, tab, usageFilters, usageBeforeID, fetchUsagePage])
 
-  // Optional 5-second overview auto-refresh
+  // Optional 5-second overview auto-refresh (visibility-aware)
   useEffect(() => {
     if (!authed || !autoRefresh || tab !== 'overview' || dashboard?.must_change_admin_secret) return
-    const intervalID = window.setInterval(() => {
-      void refreshOverview()
-    }, 5000)
-    return () => window.clearInterval(intervalID)
+    let intervalID: number | null = null
+
+    const startPolling = () => {
+      if (intervalID !== null) return
+      intervalID = window.setInterval(() => {
+        if (!document.hidden) {
+          void refreshOverview()
+        }
+      }, 5000)
+    }
+
+    const stopPolling = () => {
+      if (intervalID === null) return
+      window.clearInterval(intervalID)
+      intervalID = null
+    }
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopPolling()
+      } else {
+        void refreshOverview()
+        startPolling()
+      }
+    }
+
+    if (!document.hidden) {
+      startPolling()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      stopPolling()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [authed, autoRefresh, tab, dashboard?.must_change_admin_secret, refreshOverview])
 
   useEffect(() => {
@@ -406,19 +599,30 @@ export default function App() {
     }
     sessionStorage.setItem(ADMIN_SECRET_STORAGE_KEY, trimmed)
     setSecret(trimmed)
-    await refreshAll(trimmed)
+    await bootstrapSession(tab, trimmed)
   }
 
   const handleForcedSecretChange = async (newSecret: string) => {
-    await apiFetch('/api/admin/v1/auth/change-secret', {
+    const res = await apiFetch('/api/admin/v1/auth/change-secret', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ current_secret: secret, new_secret: newSecret }),
     })
+    const data = (await res.json()) as ChangeSecretResponse
     sessionStorage.setItem(ADMIN_SECRET_STORAGE_KEY, newSecret)
     setSecret(newSecret)
     setSecretInput(newSecret)
-    await refreshAll(newSecret)
+    setDashboard((prev) =>
+      prev
+        ? {
+            ...prev,
+            must_change_admin_secret:
+              typeof data.must_change_admin_secret === 'boolean'
+                ? data.must_change_admin_secret
+                : false,
+          }
+        : prev,
+    )
     notify('success', 'Admin secret updated and saved atomically to config.yaml.')
   }
 
@@ -469,13 +673,18 @@ export default function App() {
   // Models actions
   const toggleModel = async (m: ModelConfig) => {
     try {
-      await apiFetch('/api/admin/v1/models/upsert', {
+      const res = await apiFetch('/api/admin/v1/models/upsert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...m, enabled: !m.enabled }),
       })
+      const data = (await res.json()) as ModelsUpsertResponse
+      if (Array.isArray(data.models)) {
+        const nextModels = data.models
+        setCfg((prev) => (prev ? { ...prev, models: nextModels } : prev))
+        setDashboard((prev) => applyModelsToDashboard(prev, nextModels))
+      }
       notify('success', `${!m.enabled ? 'Enabled' : 'Disabled'} model ${m.id}`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Model update failed: ${formatErrorMessage(err)}`)
     }
@@ -484,7 +693,7 @@ export default function App() {
   const addModel = async (id: string, upstream: string) => {
     if (!id.trim()) return
     try {
-      await apiFetch('/api/admin/v1/models/upsert', {
+      const res = await apiFetch('/api/admin/v1/models/upsert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -493,8 +702,13 @@ export default function App() {
           enabled: true,
         }),
       })
+      const data = (await res.json()) as ModelsUpsertResponse
+      if (Array.isArray(data.models)) {
+        const nextModels = data.models
+        setCfg((prev) => (prev ? { ...prev, models: nextModels } : prev))
+        setDashboard((prev) => applyModelsToDashboard(prev, nextModels))
+      }
       notify('success', `Onboarded model ${id.trim()}`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Model onboard failed: ${formatErrorMessage(err)}`)
     }
@@ -508,9 +722,14 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: pricingSyncURL }),
       })
-      const data = await res.json()
+      const data = (await res.json()) as PricingSyncResponse
+      if (Array.isArray(data.pricing)) {
+        setPricing(data.pricing)
+      }
+      if (data.sync_status) {
+        setPricingSyncStatus(data.sync_status)
+      }
       notify('success', `Synced ${data.synced ?? 0} official pricing specs`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Pricing sync failed: ${formatErrorMessage(err)}`)
     } finally {
@@ -530,10 +749,14 @@ export default function App() {
       const data = await res.json()
       setFetchedModels(data.models || [])
       notify('success', `Fetched ${(data.models || []).length} models from ${channelID}`)
-      await refreshAll()
+      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+        () => {},
+      )
     } catch (err) {
       notify('error', `Model fetch failed: ${formatErrorMessage(err)}`)
-      await refreshAll()
+      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+        () => {},
+      )
     } finally {
       setFetchingCh('')
     }
@@ -674,15 +897,19 @@ export default function App() {
         aisEditor.mode === 'edit'
           ? cfg.upstreams.aistudio.map((ch) => (ch.id === aisEditor.originalID ? payload : ch))
           : [...cfg.upstreams.aistudio, payload]
-      await apiFetch('/api/admin/v1/config', {
+      const res = await apiFetch('/api/admin/v1/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ upstreams: { aistudio: nextList } }),
       })
+      const updatedCfg = (await res.json()) as GemMuxConfig
+      setCfg(updatedCfg)
       setAisEditor(null)
       setAisProbe(null)
       notify('success', `Saved AI Studio channel ${payload.id}`)
-      await refreshAll()
+      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+        () => {},
+      )
     } catch (err) {
       setUpstreamFormError(formatErrorMessage(err))
     } finally {
@@ -845,15 +1072,19 @@ export default function App() {
         vtxEditor.mode === 'edit'
           ? cfg.upstreams.vertex.map((ch) => (ch.id === vtxEditor.originalID ? payload : ch))
           : [...cfg.upstreams.vertex, payload]
-      await apiFetch('/api/admin/v1/config', {
+      const res = await apiFetch('/api/admin/v1/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ upstreams: { vertex: nextList } }),
       })
+      const updatedCfg = (await res.json()) as GemMuxConfig
+      setCfg(updatedCfg)
       setVtxEditor(null)
       setVtxProbe(null)
       notify('success', `Saved Cloud Gemini (Vertex AI) channel ${payload.id}`)
-      await refreshAll()
+      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+        () => {},
+      )
     } catch (err) {
       setUpstreamFormError(formatErrorMessage(err))
     } finally {
@@ -877,7 +1108,9 @@ export default function App() {
           ? result.message || `Verified ${channelID}`
           : `Probe failed for ${channelID}: ${result.error || 'error'}`,
       )
-      await refreshAll()
+      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+        () => {},
+      )
     } catch (err) {
       const msg = formatErrorMessage(err)
       setRowProbes((prev) => ({ ...prev, [channelID]: { loading: false, error: msg } }))
@@ -901,13 +1134,17 @@ export default function App() {
                 ch.id === channelID ? { ...ch, enabled: !ch.enabled } : ch,
               ),
             }
-      await apiFetch('/api/admin/v1/config', {
+      const res = await apiFetch('/api/admin/v1/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ upstreams: upstreamsPayload }),
       })
+      const updatedCfg = (await res.json()) as GemMuxConfig
+      setCfg(updatedCfg)
       notify('success', `Updated channel ${channelID}`)
-      await refreshAll()
+      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+        () => {},
+      )
     } catch (err) {
       notify('error', `Update failed: ${formatErrorMessage(err)}`)
     } finally {
@@ -921,29 +1158,35 @@ export default function App() {
     try {
       if (backend === 'aistudio') {
         const nextList = cfg.upstreams.aistudio.filter((ch) => ch.id !== channelID)
-        await apiFetch('/api/admin/v1/config', {
+        const res = await apiFetch('/api/admin/v1/config', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ upstreams: { aistudio: nextList } }),
         })
+        const updatedCfg = (await res.json()) as GemMuxConfig
+        setCfg(updatedCfg)
         if (aisEditor?.originalID === channelID) {
           setAisEditor(null)
           setAisProbe(null)
         }
       } else {
         const nextList = cfg.upstreams.vertex.filter((ch) => ch.id !== channelID)
-        await apiFetch('/api/admin/v1/config', {
+        const res = await apiFetch('/api/admin/v1/config', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ upstreams: { vertex: nextList } }),
         })
+        const updatedCfg = (await res.json()) as GemMuxConfig
+        setCfg(updatedCfg)
         if (vtxEditor?.originalID === channelID) {
           setVtxEditor(null)
           setVtxProbe(null)
         }
       }
       notify('success', `Deleted channel ${channelID}`)
-      await refreshAll()
+      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+        () => {},
+      )
     } catch (err) {
       notify('error', `Delete failed: ${formatErrorMessage(err)}`)
     } finally {
@@ -975,8 +1218,14 @@ export default function App() {
       })
       const created: ClientToken = await res.json()
       setNewlyCreatedToken(created)
+      const redactedToken: ClientToken = { ...created, key: REDACTED_SENTINEL }
+      setCfg((prev) => {
+        if (!prev) return prev
+        const nextTokens = [...prev.tokens, redactedToken]
+        setDashboard((dash) => applyTokensToDashboard(dash, nextTokens))
+        return { ...prev, tokens: nextTokens }
+      })
       notify('success', 'Issued new downstream API token (copy now — shown once)')
-      await refreshAll()
     } catch (err) {
       notify('error', `Token issuance failed: ${formatErrorMessage(err)}`)
     }
@@ -985,8 +1234,13 @@ export default function App() {
   const deleteToken = async (id: string) => {
     try {
       await apiFetch(`/api/admin/v1/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      setCfg((prev) => {
+        if (!prev) return prev
+        const nextTokens = prev.tokens.filter((t) => t.id !== id)
+        setDashboard((dash) => applyTokensToDashboard(dash, nextTokens))
+        return { ...prev, tokens: nextTokens }
+      })
       notify('success', `Revoked token ${id}`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Revoke failed: ${formatErrorMessage(err)}`)
     }
@@ -995,21 +1249,26 @@ export default function App() {
   // Plugins & CLI actions
   const reloadPlugins = async () => {
     try {
-      await apiFetch('/api/admin/v1/plugins/reload', { method: 'POST' })
+      const res = await apiFetch('/api/admin/v1/plugins/reload', { method: 'POST' })
+      const data = (await res.json()) as PluginsMutationResponse
+      if (Array.isArray(data.plugins)) {
+        setWasmPlugins(data.plugins)
+      }
       notify('success', 'Hot-reloaded WASM plugins')
-      await refreshAll()
     } catch (err) {
       notify('error', `Plugin reload failed: ${formatErrorMessage(err)}`)
     }
   }
 
-  const fetchPluginRegistry = async () => {
+  const fetchPluginRegistry = async (options?: { silent?: boolean }) => {
     setLoadingRegistry(true)
     try {
       const res = await apiFetch('/api/admin/v1/plugins/registry')
       const data = await res.json()
       setRegistryPlugins(data.plugins || [])
-      notify('success', `Loaded ${(data.plugins || []).length} plugins from registry`)
+      if (!options?.silent) {
+        notify('success', `Loaded ${(data.plugins || []).length} plugins from registry`)
+      }
     } catch (err) {
       notify('error', `Registry fetch failed: ${formatErrorMessage(err)}`)
     } finally {
@@ -1020,7 +1279,7 @@ export default function App() {
   const installRegistryPlugin = async (rp: RegistryPlugin) => {
     setInstallingPlugin(rp.id)
     try {
-      await apiFetch('/api/admin/v1/plugins/install', {
+      const res = await apiFetch('/api/admin/v1/plugins/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1033,9 +1292,12 @@ export default function App() {
           allowed_hosts: rp.allowed_hosts,
         }),
       })
+      const data = (await res.json()) as PluginsMutationResponse
+      if (Array.isArray(data.plugins)) {
+        setWasmPlugins(data.plugins)
+      }
       notify('success', `Installed & SHA-256 verified ${rp.id}.wasm`)
-      await refreshAll()
-      await fetchPluginRegistry()
+      await fetchPluginRegistry({ silent: true })
     } catch (err) {
       notify('error', `Install failed: ${formatErrorMessage(err)}`)
     } finally {
@@ -1046,13 +1308,16 @@ export default function App() {
   const togglePluginEnabled = async (p: WASMPlugin) => {
     const id = p.file.replace(/\.wasm$/i, '')
     try {
-      await apiFetch('/api/admin/v1/plugins/toggle', {
+      const res = await apiFetch('/api/admin/v1/plugins/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: id, enabled: !p.enabled }),
       })
+      const data = (await res.json()) as PluginsMutationResponse
+      if (Array.isArray(data.plugins)) {
+        setWasmPlugins(data.plugins)
+      }
       notify('success', `${!p.enabled ? 'Enabled' : 'Disabled'} plugin ${p.name}`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Toggle failed: ${formatErrorMessage(err)}`)
     }
@@ -1061,9 +1326,14 @@ export default function App() {
   const uninstallPlugin = async (p: WASMPlugin) => {
     const id = p.file.replace(/\.wasm$/i, '')
     try {
-      await apiFetch(`/api/admin/v1/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      const res = await apiFetch(`/api/admin/v1/plugins/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      })
+      const data = (await res.json()) as PluginsMutationResponse
+      if (Array.isArray(data.plugins)) {
+        setWasmPlugins(data.plugins)
+      }
       notify('success', `Removed plugin ${p.name}`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Uninstall failed: ${formatErrorMessage(err)}`)
     }
@@ -1072,7 +1342,7 @@ export default function App() {
   const injectClientTool = async (toolID: string) => {
     const firstTokenID = cfg?.tokens.find((t) => t.enabled)?.id
     try {
-      await apiFetch('/api/admin/v1/desktop/inject', {
+      const res = await apiFetch('/api/admin/v1/desktop/inject', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1081,8 +1351,9 @@ export default function App() {
           ...(firstTokenID ? { token_id: firstTokenID } : {}),
         }),
       })
+      const updated = (await res.json()) as DesktopClient
+      setDesktopClients((prev) => upsertDesktopClient(prev, updated))
       notify('success', `Injected GemMux config into ${toolID} (backup saved)`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Inject failed: ${formatErrorMessage(err)}`)
     }
@@ -1090,13 +1361,14 @@ export default function App() {
 
   const restoreClientTool = async (toolID: string) => {
     try {
-      await apiFetch('/api/admin/v1/desktop/restore', {
+      const res = await apiFetch('/api/admin/v1/desktop/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tool_id: toolID }),
       })
+      const updated = (await res.json()) as DesktopClient
+      setDesktopClients((prev) => upsertDesktopClient(prev, updated))
       notify('success', `Restored original backup for ${toolID}`)
-      await refreshAll()
     } catch (err) {
       notify('error', `Restore failed: ${formatErrorMessage(err)}`)
     }
@@ -1113,8 +1385,10 @@ export default function App() {
         body: yamlText,
       })
       notify('success', 'Saved & hot-reloaded config.yaml')
-      await refreshAll()
-      await loadYAML()
+      await loadResources(['yaml', 'dashboard', 'config'], {
+        showGlobalLoading: false,
+        notifyErrors: true,
+      })
     } catch (err) {
       const msg = formatErrorMessage(err)
       setYamlError(`YAML validation error: ${msg}`)
@@ -1215,7 +1489,7 @@ export default function App() {
         autoRefresh={autoRefresh}
         onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
         loading={loading}
-        onRefresh={() => void refreshAll()}
+        onRefresh={() => void refreshActiveTab(tab)}
         onSignOut={clearSession}
         origin={origin}
         copiedKey={copiedKey}
