@@ -1,10 +1,13 @@
 package gateway
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gemmux/gemmux/internal/affinity"
@@ -95,5 +98,62 @@ func TestGatewayRejectsPathTraversalAndMissingModelAndCrossTenantAffinity(t *tes
 	gw.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for cross-tenant stateful subroute, got %d", getRec.Code)
+	}
+}
+
+func TestGatewayDuplicateJSONKeysOverrideGovernance(t *testing.T) {
+	dupPayload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"temperature":0.1,"temperature":2.0}}`)
+
+	var upstreamHits atomic.Int32
+	var gotUpstreamBody []byte
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		gotUpstreamBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}`))
+	}))
+	defer mock.Close()
+
+	gw, _, cfgMgr := setupTestGateway(t, mock.URL)
+
+	// 1. With no overrides configured, duplicate keys pass through bit-for-bit via Zero-Parse Fast-Path.
+	reqPass := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", bytes.NewReader(dupPayload))
+	reqPass.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	recPass := httptest.NewRecorder()
+	gw.ServeHTTP(recPass, reqPass)
+	if recPass.Code != http.StatusOK {
+		t.Fatalf("expected 200 without overrides, got %d: %s", recPass.Code, recPass.Body.String())
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit without overrides, got %d", upstreamHits.Load())
+	}
+	if !bytes.Equal(gotUpstreamBody, dupPayload) {
+		t.Fatalf("expected bit-for-bit Fast-Path passthrough\ngot:  %s\nwant: %s", gotUpstreamBody, dupPayload)
+	}
+
+	// 2. With active overrides, duplicate JSON keys must fail closed with HTTP 400 and never hit upstream.
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Overrides = config.OverrideRules{
+			ForceSet: map[string]any{
+				"generationConfig.temperature": 0.2,
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("update overrides: %v", err)
+	}
+
+	reqReject := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", bytes.NewReader(dupPayload))
+	reqReject.Header.Set("x-goog-api-key", "gm-sk-local-dev")
+	recReject := httptest.NewRecorder()
+	gw.ServeHTTP(recReject, reqReject)
+	if recReject.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for duplicate JSON keys with active overrides, got %d: %s", recReject.Code, recReject.Body.String())
+	}
+	if !strings.Contains(recReject.Body.String(), "duplicate JSON key") {
+		t.Fatalf("expected error message mentioning duplicate JSON key, got %s", recReject.Body.String())
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected upstream not to be called on duplicate-key rejection, got %d total hits", upstreamHits.Load())
 	}
 }
