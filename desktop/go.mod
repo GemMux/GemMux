@@ -4,7 +4,7 @@ go 1.26.12
 
 require (
 	github.com/gemmux/gemmux v0.0.0
-	github.com/wailsapp/wails/v2 v2.17.5
+	github.com/wailsapp/wails/v2 v2.17.7
 )
 
 require (
