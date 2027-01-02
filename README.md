@@ -54,6 +54,11 @@ flowchart LR
 
 ```bash
 cp config.example.yaml config.yaml
+mkdir -p data plugins
+# Linux bind mounts only: container runs as non-root `gemmux` (UID 10001)
+sudo chown -R 10001:10001 ./data ./plugins
+sudo chown 10001:10001 ./config.yaml # required for WebUI secret rotation & config saves
+
 docker run -d \
   --name gemmux \
   --restart unless-stopped \
@@ -82,11 +87,13 @@ services:
       TZ: America/Los_Angeles
 ```
 
+> **Linux bind-mount permissions:** The Docker image runs as non-root `gemmux` (UID `10001`). On Linux hosts, create `./data` and `./plugins` beforehand and grant UID `10001` ownership (`chown -R 10001:10001 ./data ./plugins`), and ensure `./config.yaml` is writable by UID `10001` when rotating secrets or saving settings from the WebUI. If you mount `./config.yaml` read-only, replace `gemmux-change-me` in `config.yaml` before container startup because first-login secret rotation writes back to `config.yaml`. (Docker Desktop on macOS/Windows handles bind-mount permissions automatically.)
+
 ### Build Zero-CGO Single Binary from Source
 
 ```bash
 # 1. Build embedded WebUI console
-cd web && bun install && bun run build && cd ..
+cd web && bun install --frozen-lockfile && bun run build && cd ..
 
 # 2. Build zero-CGO binary (pure Go + modernc.org/sqlite + wazero)
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gemmux ./cmd/gemmux
@@ -96,7 +103,7 @@ cp config.example.yaml config.yaml
 ./bin/gemmux --config config.yaml
 ```
 
-Open `http://127.0.0.1:8080/` and unlock the embedded console with `server.admin_secret` (default `gemmux-change-me` in [`config.example.yaml`](./config.example.yaml)).
+Open `http://127.0.0.1:8080/` and unlock the embedded console with `server.admin_secret` (default `gemmux-change-me` in [`config.example.yaml`](./config.example.yaml); signing in with `gemmux-change-me` forces rotation to a new secret of at least 8 characters).
 
 ### Connect Google's Official `gemini-api` CLI in 10 Seconds
 
