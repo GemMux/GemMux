@@ -249,3 +249,54 @@ func DialSafePublicContext(base *net.Dialer) func(ctx context.Context, network, 
 		return nil, firstErr
 	}
 }
+
+// CopyForwardHeaders copies safe request headers from src to dst while
+// stripping hop-by-hop headers (including RFC 9110 §7.6.1 Connection-nominated
+// headers), client credentials, billing-override headers, and proxy-chain
+// forwarding headers. It never mutates src.
+func CopyForwardHeaders(dst, src http.Header) {
+	if dst == nil || len(src) == 0 {
+		return
+	}
+
+	var connSkip map[string]struct{}
+	for k, vals := range src {
+		if !strings.EqualFold(k, "connection") {
+			continue
+		}
+		for _, v := range vals {
+			for _, tok := range strings.Split(v, ",") {
+				tok = strings.ToLower(strings.TrimSpace(tok))
+				if tok == "" {
+					continue
+				}
+				if connSkip == nil {
+					connSkip = make(map[string]struct{})
+				}
+				connSkip[tok] = struct{}{}
+			}
+		}
+	}
+
+	for k, vals := range src {
+		lower := strings.ToLower(k)
+		if strings.HasPrefix(lower, "x-forwarded-") {
+			continue
+		}
+		switch lower {
+		case "host", "content-length", "accept-encoding",
+			"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+			"te", "trailers", "transfer-encoding", "upgrade",
+			"authorization", "x-goog-api-key", "x-api-key", "cookie", "x-admin-secret",
+			"x-goog-user-project",
+			"forwarded", "x-real-ip":
+			continue
+		}
+		if _, skip := connSkip[lower]; skip {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
