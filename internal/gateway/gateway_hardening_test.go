@@ -157,3 +157,206 @@ func TestGatewayDuplicateJSONKeysOverrideGovernance(t *testing.T) {
 		t.Fatalf("expected upstream not to be called on duplicate-key rejection, got %d total hits", upstreamHits.Load())
 	}
 }
+
+func TestGatewayCachedContentNormalizationAndFailClosedAffinity(t *testing.T) {
+	var hitsA, hitsB atomic.Int32
+	mockA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsA.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"from-A"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}`))
+	}))
+	defer mockA.Close()
+
+	mockB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsB.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"from-B"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}`))
+	}))
+	defer mockB.Close()
+
+	dir := t.TempDir()
+	cfgMgr, err := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	t.Cleanup(func() { _ = cfgMgr.Close() })
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Tokens = []config.ClientToken{
+			{ID: "tok-a", Name: "Tenant A", Key: "gm-sk-a", Enabled: true},
+			{ID: "tok-b", Name: "Tenant B", Key: "gm-sk-b", Enabled: true},
+		}
+		// Give channel B higher priority (0) than channel A (1) so unpinned requests go to B.
+		c.Upstreams.AIStudio = []config.AIStudioChannel{
+			{
+				ID:                  "ais-b",
+				Name:                "Channel B",
+				Enabled:             true,
+				Priority:            0,
+				BaseURL:             mockB.URL,
+				AllowUnlistedModels: true,
+				Keys: []config.AIStudioKey{
+					{ID: "kb1", APIKey: "AIza-test-b", ProjectID: "proj-b", Tier: "paid", Enabled: true},
+				},
+			},
+			{
+				ID:                  "ais-a",
+				Name:                "Channel A",
+				Enabled:             true,
+				Priority:            1,
+				BaseURL:             mockA.URL,
+				AllowUnlistedModels: true,
+				Keys: []config.AIStudioKey{
+					{ID: "ka1", APIKey: "AIza-test-a", ProjectID: "proj-a", Tier: "paid", Enabled: true},
+				},
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	led, err := ledger.Open(filepath.Join(dir, "ledger.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	t.Cleanup(func() { _ = led.Close() })
+	aff, err := affinity.New(led.DB(), 1024)
+	if err != nil {
+		t.Fatalf("open affinity: %v", err)
+	}
+	t.Cleanup(aff.Close)
+	pool := proxy.NewPool()
+	gw := New(Deps{
+		Config:    cfgMgr,
+		Catalog:   catalog.New(),
+		Affinity:  aff,
+		Scheduler: scheduler.New(),
+		Ledger:    led,
+		AIStudio:  aistudio.New(pool),
+		Vertex:    vertex.New(pool),
+	})
+
+	// Seed bare cachedContent key (matching extractCreatedResourceID) owned by tok-a on channel A.
+	if err := aff.PutSync(affinity.Record{
+		ResourceID:    "cc_123",
+		ResourceKind:  "cached_content",
+		UpstreamID:    "cc_123",
+		TokenID:       "tok-a",
+		BackendFamily: "aistudio",
+		ChannelID:     "ais-a",
+		ProjectID:     "proj-a",
+	}); err != nil {
+		t.Fatalf("seed cachedContent affinity: %v", err)
+	}
+
+	// Seed legacy ownerless records (TokenID == "").
+	if err := aff.PutSync(affinity.Record{
+		ResourceID:    "cc_legacy",
+		ResourceKind:  "cached_content",
+		UpstreamID:    "cc_legacy",
+		TokenID:       "",
+		BackendFamily: "aistudio",
+		ChannelID:     "ais-a",
+		ProjectID:     "proj-a",
+	}); err != nil {
+		t.Fatalf("seed legacy cachedContent affinity: %v", err)
+	}
+	if err := aff.PutSync(affinity.Record{
+		ResourceID:    "v1_legacy_job",
+		ResourceKind:  "interaction",
+		UpstreamID:    "v1_legacy_job",
+		TokenID:       "",
+		BackendFamily: "aistudio",
+		ChannelID:     "ais-a",
+		ProjectID:     "proj-a",
+	}); err != nil {
+		t.Fatalf("seed legacy interaction affinity: %v", err)
+	}
+
+	refs := []string{
+		"cc_123",
+		"cachedContents/cc_123",
+		"projects/p/locations/us-central1/cachedContents/cc_123",
+	}
+
+	// 1. Owning tenant A must match bare key and pin to channel A for all reference formats.
+	for i, ref := range refs {
+		body := `{"cachedContent":"` + ref + `","contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", strings.NewReader(body))
+		req.Header.Set("x-goog-api-key", "gm-sk-a")
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("owner request for %q failed: %d %s", ref, rec.Code, rec.Body.String())
+		}
+		if hitsA.Load() != int32(i+1) || hitsB.Load() != 0 {
+			t.Fatalf("expected %q to pin to channel A (hitsA=%d, hitsB=%d)", ref, hitsA.Load(), hitsB.Load())
+		}
+	}
+
+	// 2. Non-owning tenant B must receive HTTP 404 without forwarding upstream for all reference formats.
+	for _, ref := range refs {
+		body := `{"cachedContent":"` + ref + `","contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", strings.NewReader(body))
+		req.Header.Set("x-goog-api-key", "gm-sk-b")
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for cross-tenant cachedContent %q, got %d: %s", ref, rec.Code, rec.Body.String())
+		}
+	}
+	if hitsA.Load() != int32(len(refs)) || hitsB.Load() != 0 {
+		t.Fatalf("cross-tenant cachedContent requests must not hit upstream (hitsA=%d, hitsB=%d)", hitsA.Load(), hitsB.Load())
+	}
+
+	// 3. Legacy ownerless cachedContent must fail closed with HTTP 404 in dispatch.
+	legacyReq := httptest.NewRequest(
+		http.MethodPost,
+		"/v1beta/models/gemini-4-neon:generateContent",
+		strings.NewReader(`{"cachedContent":"cachedContents/cc_legacy","contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+	)
+	legacyReq.Header.Set("x-goog-api-key", "gm-sk-a")
+	legacyRec := httptest.NewRecorder()
+	gw.ServeHTTP(legacyRec, legacyReq)
+	if legacyRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for ownerless cachedContent in dispatch, got %d: %s", legacyRec.Code, legacyRec.Body.String())
+	}
+
+	// 4. dispatch must fail closed with HTTP 404 when tok is nil or tok.ID is empty.
+	cfg := cfgMgr.Get()
+	for _, badTok := range []*config.ClientToken{nil, {ID: "", Key: "gm-sk-empty", Enabled: true}} {
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", nil)
+		rec := httptest.NewRecorder()
+		gw.dispatch(rec, req, dispatchPlan{
+			cfg:           cfg,
+			tok:           badTok,
+			clientProto:   "gemini",
+			upstreamProto: "gemini",
+			upstreamPath:  "/v1beta/models/gemini-4-neon:generateContent",
+			rawBody:       []byte(`{"cachedContent":"cachedContents/cc_123"}`),
+		})
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 in dispatch for tok=%+v, got %d: %s", badTok, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. handleStatefulResourceSubroute must fail closed with HTTP 404 for ownerless records and nil/empty tok.
+	subLegacyReq := httptest.NewRequest(http.MethodGet, "/v1beta/interactions/v1_legacy_job", nil)
+	subLegacyReq.Header.Set("Authorization", "Bearer gm-sk-a")
+	subLegacyRec := httptest.NewRecorder()
+	gw.ServeHTTP(subLegacyRec, subLegacyReq)
+	if subLegacyRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for ownerless stateful subroute, got %d: %s", subLegacyRec.Code, subLegacyRec.Body.String())
+	}
+	for _, badTok := range []*config.ClientToken{nil, {ID: "", Key: "gm-sk-empty", Enabled: true}} {
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/cachedContents/cc_123", nil)
+		rec := httptest.NewRecorder()
+		gw.handleStatefulResourceSubroute(rec, req, cfg, badTok, "cached_content", "cc_123")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 in handleStatefulResourceSubroute for tok=%+v, got %d", badTok, rec.Code)
+		}
+	}
+	if hitsA.Load() != int32(len(refs)) || hitsB.Load() != 0 {
+		t.Fatalf("fail-closed requests must not hit upstream (hitsA=%d, hitsB=%d)", hitsA.Load(), hitsB.Load())
+	}
+}

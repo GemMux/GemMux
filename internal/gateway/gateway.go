@@ -518,7 +518,7 @@ func (g *Gateway) handleNativeBodyModelRoute(w http.ResponseWriter, r *http.Requ
 
 func (g *Gateway) handleStatefulResourceSubroute(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, resKind, resID string) {
 	rec, ok := g.affinity.Get(resID)
-	if !ok || (tok != nil && rec.TokenID != "" && rec.TokenID != tok.ID) {
+	if !ok || tok == nil || tok.ID == "" || rec.TokenID == "" || rec.TokenID != tok.ID {
 		writeNormalizedError(w, detectClientProtocol(r.URL.Path), http.StatusNotFound,
 			fmt.Sprintf("stateful %s %q not found in GemMux affinity store", resKind, resID))
 		return
@@ -761,8 +761,17 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 	if pinProject == "" && len(p.rawBody) > 0 {
 		for _, field := range []string{"previous_interaction_id", "previous_response_id", "cachedContent"} {
 			if refID, ok := vertexnorm.ExtractTopLevelStringField(p.rawBody, field); ok && refID != "" {
-				if rec, found := g.affinity.Get(refID); found {
-					if p.tok != nil && rec.TokenID != "" && rec.TokenID != p.tok.ID {
+				lookupID := refID
+				if field == "cachedContent" {
+					if idx := strings.LastIndexByte(lookupID, '/'); idx >= 0 {
+						lookupID = lookupID[idx+1:]
+					}
+				}
+				if lookupID == "" {
+					continue
+				}
+				if rec, found := g.affinity.Get(lookupID); found {
+					if p.tok == nil || p.tok.ID == "" || rec.TokenID == "" || rec.TokenID != p.tok.ID {
 						writeNormalizedError(w, p.clientProto, http.StatusNotFound,
 							fmt.Sprintf("referenced %s %q not found", field, refID))
 						return
