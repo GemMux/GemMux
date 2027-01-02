@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import {
   Activity,
   AlertCircle,
@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react'
 import { SIDEBAR_STORAGE_KEY, type Tab, type ThemeMode, type ToastMessage } from '../types'
+import { useOverlayFocus } from '../lib/useOverlayFocus'
 
 interface NavGroup {
   label: string
@@ -132,15 +133,19 @@ export function Shell({
     return typeof window !== 'undefined' && window.innerWidth < 1080
   })
   const [mobileOpen, setMobileOpen] = useState(false)
+  const mobileDrawerRef = useRef<HTMLElement>(null)
+  const mobileCloseButtonRef = useRef<HTMLButtonElement>(null)
+  const mobileMenuButtonRef = useRef<HTMLButtonElement>(null)
 
-  useEffect(() => {
-    if (!mobileOpen) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileOpen(false)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [mobileOpen])
+  useOverlayFocus({
+    open: mobileOpen,
+    containerRef: mobileDrawerRef,
+    trapFocus: true,
+    initialFocusRef: mobileCloseButtonRef,
+    returnFocusRef: mobileMenuButtonRef,
+    dismissible: true,
+    onEscape: () => setMobileOpen(false),
+  })
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -286,6 +291,8 @@ export function Shell({
           onClick={() => setMobileOpen(false)}
         >
           <aside
+            ref={mobileDrawerRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="Mobile navigation"
@@ -298,6 +305,7 @@ export function Shell({
                 <span className="text-base font-bold tracking-tight">GemMux</span>
               </div>
               <button
+                ref={mobileCloseButtonRef}
                 type="button"
                 aria-label="Close navigation menu"
                 onClick={() => setMobileOpen(false)}
@@ -316,6 +324,7 @@ export function Shell({
         <header className="sticky top-0 z-20 h-14 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#090d16]/95 backdrop-blur-xs px-4 sm:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
+              ref={mobileMenuButtonRef}
               type="button"
               aria-label="Open navigation menu"
               onClick={() => setMobileOpen(true)}
@@ -438,7 +447,7 @@ export function Shell({
           )}
         </div>
 
-        <main id="main-content" className="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto">
+        <main id="main-content" tabIndex={-1} className="flex-1 px-4 sm:px-6 py-6 max-w-7xl w-full mx-auto">
           {children}
         </main>
       </div>

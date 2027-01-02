@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { KeyRound, LogOut, ShieldAlert } from 'lucide-react'
 import { DEFAULT_ADMIN_SECRET } from '../types'
+import { useOverlayFocus } from '../lib/useOverlayFocus'
 
 interface ForceChangeSecretModalProps {
   open: boolean
@@ -17,6 +18,16 @@ export function ForceChangeSecretModal({
   const [confirmSecret, setConfirmSecret] = useState('')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const newSecretInputRef = useRef<HTMLInputElement>(null)
+
+  useOverlayFocus({
+    open,
+    containerRef: dialogRef,
+    trapFocus: true,
+    initialFocusRef: newSecretInputRef,
+    dismissible: false,
+  })
 
   if (!open) return null
 
@@ -51,6 +62,8 @@ export function ForceChangeSecretModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs">
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="force-rotate-title"
@@ -91,9 +104,9 @@ export function ForceChangeSecretModal({
               New Admin Secret
             </label>
             <input
+              ref={newSecretInputRef}
               id="new-admin-secret"
               type="password"
-              autoFocus
               autoComplete="new-password"
               value={newSecret}
               onChange={(e) => setNewSecret(e.target.value)}
