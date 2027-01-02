@@ -1324,3 +1324,186 @@ func TestAdminPluginsUnifiedStatusAndRegistrySync(t *testing.T) {
 		t.Fatalf("expected registry_plugins[0].installed=false after delete, got %+v", delResp.RegistryPlugins)
 	}
 }
+
+func TestAdminModelUpsertPreservesOmittedOverridesAndClearsExplicitNulls(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgMgr, err := config.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	deposit := 0.75
+	interactions := true
+	openaiCompat := false
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
+		c.Models = []config.ModelConfig{
+			{
+				ID:                   "gemini-2.5-pro",
+				UpstreamModel:        "gemini-2.5-pro-preview",
+				Enabled:              false,
+				Backends:             []string{"aistudio"},
+				DepositUSD:           &deposit,
+				SupportsInteractions: &interactions,
+				SupportsOpenAICompat: &openaiCompat,
+				Pricing: &config.PricingOverride{
+					InputPer1M:  2.5,
+					OutputPer1M: 12.5,
+				},
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+
+	// 1. Re-enable with minimal payload (case-insensitive ID) -> must preserve all omitted overrides.
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/v1/models/upsert",
+		bytes.NewReader([]byte(`{"id":"GEMINI-2.5-PRO","upstream_model":"gemini-2.5-pro","enabled":true}`)))
+	req.Header.Set("X-Admin-Secret", testAdminSecret)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var parsed struct {
+		Models []config.ModelConfig `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(parsed.Models) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(parsed.Models))
+	}
+	got := parsed.Models[0]
+	if got.ID != "gemini-2.5-pro" || got.UpstreamModel != "gemini-2.5-pro" || !got.Enabled {
+		t.Fatalf("unexpected core fields: %+v", got)
+	}
+	if len(got.Backends) != 1 || got.Backends[0] != "aistudio" {
+		t.Fatalf("expected backends preserved as [aistudio], got %v", got.Backends)
+	}
+	if got.DepositUSD == nil || *got.DepositUSD != 0.75 {
+		t.Fatalf("expected deposit_usd preserved as 0.75, got %v", got.DepositUSD)
+	}
+	if got.SupportsInteractions == nil || !*got.SupportsInteractions {
+		t.Fatalf("expected supports_interactions preserved as true, got %v", got.SupportsInteractions)
+	}
+	if got.SupportsOpenAICompat == nil || *got.SupportsOpenAICompat {
+		t.Fatalf("expected supports_openai_compat preserved as false, got %v", got.SupportsOpenAICompat)
+	}
+	if got.Pricing == nil || got.Pricing.InputPer1M != 2.5 || got.Pricing.OutputPer1M != 12.5 {
+		t.Fatalf("expected pricing override preserved, got %+v", got.Pricing)
+	}
+
+	// 2. Explicitly clear backends ([]) and deposit_usd (null) while leaving pricing & capability flags omitted.
+	reqClear := httptest.NewRequest(http.MethodPost, "/api/admin/v1/models/upsert",
+		bytes.NewReader([]byte(`{"id":"gemini-2.5-pro","backends":[],"deposit_usd":null}`)))
+	reqClear.Header.Set("X-Admin-Secret", testAdminSecret)
+	recClear := httptest.NewRecorder()
+	h.ServeHTTP(recClear, reqClear)
+	if recClear.Code != http.StatusOK {
+		t.Fatalf("expected 200 on clear, got %d: %s", recClear.Code, recClear.Body.String())
+	}
+	var parsedClear struct {
+		Models []config.ModelConfig `json:"models"`
+	}
+	if err := json.Unmarshal(recClear.Body.Bytes(), &parsedClear); err != nil {
+		t.Fatalf("decode clear response: %v", err)
+	}
+	got = parsedClear.Models[0]
+	if len(got.Backends) != 0 {
+		t.Fatalf("expected backends cleared, got %v", got.Backends)
+	}
+	if got.DepositUSD != nil {
+		t.Fatalf("expected deposit_usd cleared to nil, got %v", *got.DepositUSD)
+	}
+	if !got.Enabled || got.UpstreamModel != "gemini-2.5-pro" {
+		t.Fatalf("expected omitted enabled & upstream_model preserved, got %+v", got)
+	}
+	if got.SupportsInteractions == nil || !*got.SupportsInteractions || got.Pricing == nil || got.Pricing.InputPer1M != 2.5 {
+		t.Fatalf("expected omitted capability & pricing overrides preserved, got %+v", got)
+	}
+
+	// 3. Negative deposit_usd returns HTTP 400.
+	reqNeg := httptest.NewRequest(http.MethodPost, "/api/admin/v1/models/upsert",
+		bytes.NewReader([]byte(`{"id":"gemini-2.5-pro","deposit_usd":-1}`)))
+	reqNeg.Header.Set("X-Admin-Secret", testAdminSecret)
+	recNeg := httptest.NewRecorder()
+	h.ServeHTTP(recNeg, reqNeg)
+	if recNeg.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative deposit_usd, got %d", recNeg.Code)
+	}
+}
+
+func TestAdminDeleteModel(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgMgr, err := config.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
+		c.Models = []config.ModelConfig{
+			{ID: "gemini-2.5-pro", UpstreamModel: "gemini-2.5-pro", Enabled: true},
+			{ID: "prod-fast", UpstreamModel: "gemini-2.5-flash-lite", Enabled: false},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+
+	// 1. Delete unknown model -> HTTP 404.
+	req404 := httptest.NewRequest(http.MethodDelete, "/api/admin/v1/models/does-not-exist", nil)
+	req404.Header.Set("X-Admin-Secret", testAdminSecret)
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown model, got %d: %s", rec404.Code, rec404.Body.String())
+	}
+
+	// 2. Delete existing model case-insensitively -> HTTP 200 with remaining models persisted.
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/admin/v1/models/PROD-FAST", nil)
+	reqDel.Header.Set("X-Admin-Secret", testAdminSecret)
+	recDel := httptest.NewRecorder()
+	h.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on delete, got %d: %s", recDel.Code, recDel.Body.String())
+	}
+
+	var parsed struct {
+		Models []config.ModelConfig `json:"models"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode delete response: %v", err)
+	}
+	if len(parsed.Models) != 1 || parsed.Models[0].ID != "gemini-2.5-pro" {
+		t.Fatalf("expected only gemini-2.5-pro remaining, got %+v", parsed.Models)
+	}
+
+	// Confirm persisted to disk.
+	reloaded, err := config.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("reload config from disk: %v", err)
+	}
+	if len(reloaded.Models) != 1 || reloaded.Models[0].ID != "gemini-2.5-pro" {
+		t.Fatalf("expected deletion persisted to disk, got %+v", reloaded.Models)
+	}
+}

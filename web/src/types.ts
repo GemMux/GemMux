@@ -309,7 +309,13 @@ export interface AIStudioEditorState {
   base_url: string
   proxy_url: string
   keys: AIStudioKeyDraft[]
+  daily_usd: string
+  monthly_usd: string
+  max_concurrency: string
+  max_bg_concurrency: string
 }
+
+export type VertexCredentialTab = 'paste-json' | 'upload-file' | 'adc' | 'express-key'
 
 export interface VertexEditorState {
   mode: 'create' | 'edit'
@@ -334,6 +340,10 @@ export interface VertexEditorState {
   max_concurrency: string
   max_bg_concurrency: string
 }
+
+export type UpstreamDraft =
+  | { kind: 'aistudio'; state: AIStudioEditorState }
+  | { kind: 'vertex'; state: VertexEditorState }
 
 export interface ProbeBannerState {
   loading: boolean

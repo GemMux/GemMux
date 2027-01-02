@@ -89,6 +89,7 @@ interface ShellProps {
   tab: Tab
   onSelectTab: (next: Tab) => void
   yamlDirty: boolean
+  upstreamDirty?: boolean
   theme: ThemeMode
   onToggleTheme: () => void
   autoRefresh: boolean
@@ -108,6 +109,7 @@ export function Shell({
   tab,
   onSelectTab,
   yamlDirty,
+  upstreamDirty = false,
   theme,
   onToggleTheme,
   autoRefresh,
@@ -197,7 +199,7 @@ export function Shell({
                   {item.icon}
                   {!isIconRail && <span className="truncate">{item.label}</span>}
                 </span>
-                {!isIconRail && item.id === 'yaml' && yamlDirty && (
+                {!isIconRail && ((item.id === 'yaml' && yamlDirty) || (item.id === 'upstreams' && upstreamDirty)) && (
                   <span
                     className="h-2 w-2 rounded-full bg-amber-500 shrink-0"
                     title="Unsaved changes"
