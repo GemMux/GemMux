@@ -69,6 +69,7 @@ import { UpstreamsView } from './views/UpstreamsView'
 import { ModelsPricingView } from './views/ModelsPricingView'
 import { TokensView } from './views/TokensView'
 import { PluginsCLIView } from './views/PluginsCLIView'
+import { type PluginInstallPermissions } from './components/PluginPermissionModal'
 import { YamlConfigView } from './views/YamlConfigView'
 
 export default function App() {
@@ -104,6 +105,10 @@ export default function App() {
   const [wasmPlugins, setWasmPlugins] = useState<WASMPlugin[]>([])
   const [registryPlugins, setRegistryPlugins] = useState<RegistryPlugin[]>([])
   const [loadingRegistry, setLoadingRegistry] = useState<boolean>(false)
+  const [registryFetched, setRegistryFetched] = useState<boolean>(false)
+  const [registryError, setRegistryError] = useState<string>('')
+  const [reloadingPlugins, setReloadingPlugins] = useState<boolean>(false)
+  const [togglingPlugin, setTogglingPlugin] = useState<string>('')
   const [installingPlugin, setInstallingPlugin] = useState<string>('')
   const [desktopClients, setDesktopClients] = useState<DesktopClient[]>([])
 
@@ -188,6 +193,11 @@ export default function App() {
     setFilesStatus(null)
     setWasmPlugins([])
     setRegistryPlugins([])
+    setRegistryFetched(false)
+    setRegistryError('')
+    setReloadingPlugins(false)
+    setTogglingPlugin('')
+    setInstallingPlugin('')
     setDesktopClients([])
     setFetchedModels([])
     upstreamDraft.clearDraft()
@@ -387,8 +397,13 @@ export default function App() {
                   break
                 }
                 case 'plugins': {
-                  const plugins = await fetchPlugins(apiFetch, { signal, overrideSecret })
-                  if (!signal.aborted) setWasmPlugins(plugins)
+                  const data = await fetchPlugins(apiFetch, { signal, overrideSecret })
+                  if (signal.aborted) break
+                  setWasmPlugins(data.plugins)
+                  if (Array.isArray(data.registry_plugins)) {
+                    setRegistryPlugins(data.registry_plugins)
+                    setRegistryFetched(true)
+                  }
                   break
                 }
                 case 'desktopClients': {
@@ -1476,36 +1491,55 @@ export default function App() {
   }
 
   // Plugins & CLI actions
+  const applyPluginsMutationResponse = (data: PluginsMutationResponse) => {
+    if (Array.isArray(data.plugins)) {
+      setWasmPlugins(data.plugins)
+    }
+    if (Array.isArray(data.registry_plugins)) {
+      setRegistryPlugins(data.registry_plugins)
+      setRegistryFetched(true)
+    }
+  }
+
   const reloadPlugins = async () => {
+    setReloadingPlugins(true)
     try {
       const res = await apiFetch('/api/admin/v1/plugins/reload', { method: 'POST' })
       const data = (await res.json()) as PluginsMutationResponse
-      if (Array.isArray(data.plugins)) {
-        setWasmPlugins(data.plugins)
-      }
+      applyPluginsMutationResponse(data)
       notify('success', 'Hot-reloaded WASM plugins')
     } catch (err) {
       notify('error', `Plugin reload failed: ${formatErrorMessage(err)}`)
+    } finally {
+      setReloadingPlugins(false)
     }
   }
 
   const fetchPluginRegistry = async (options?: { silent?: boolean }) => {
     setLoadingRegistry(true)
+    setRegistryError('')
     try {
       const res = await apiFetch('/api/admin/v1/plugins/registry')
       const data = await res.json()
-      setRegistryPlugins(data.plugins || [])
+      const plugins = Array.isArray(data.plugins) ? (data.plugins as RegistryPlugin[]) : []
+      setRegistryPlugins(plugins)
+      setRegistryFetched(true)
       if (!options?.silent) {
-        notify('success', `Loaded ${(data.plugins || []).length} plugins from registry`)
+        notify('success', `Loaded ${plugins.length} plugins from registry`)
       }
     } catch (err) {
-      notify('error', `Registry fetch failed: ${formatErrorMessage(err)}`)
+      const msg = formatErrorMessage(err)
+      setRegistryError(msg)
+      notify('error', `Registry fetch failed: ${msg}`)
     } finally {
       setLoadingRegistry(false)
     }
   }
 
-  const installRegistryPlugin = async (rp: RegistryPlugin) => {
+  const installRegistryPlugin = async (
+    rp: RegistryPlugin,
+    permissions: PluginInstallPermissions,
+  ): Promise<boolean> => {
     setInstallingPlugin(rp.id)
     try {
       const res = await apiFetch('/api/admin/v1/plugins/install', {
@@ -1517,18 +1551,17 @@ export default function App() {
           wasm_url: rp.wasm_url,
           sha256: rp.sha256,
           hooks: rp.hooks,
-          allow_http: rp.allow_http,
-          allowed_hosts: rp.allowed_hosts,
+          allow_http: permissions.allow_http,
+          allowed_hosts: permissions.allow_http ? permissions.allowed_hosts : [],
         }),
       })
       const data = (await res.json()) as PluginsMutationResponse
-      if (Array.isArray(data.plugins)) {
-        setWasmPlugins(data.plugins)
-      }
+      applyPluginsMutationResponse(data)
       notify('success', `Installed & SHA-256 verified ${rp.id}.wasm`)
-      await fetchPluginRegistry({ silent: true })
+      return true
     } catch (err) {
       notify('error', `Install failed: ${formatErrorMessage(err)}`)
+      return false
     } finally {
       setInstallingPlugin('')
     }
@@ -1536,6 +1569,7 @@ export default function App() {
 
   const togglePluginEnabled = async (p: WASMPlugin) => {
     const id = p.file.replace(/\.wasm$/i, '')
+    setTogglingPlugin(id)
     try {
       const res = await apiFetch('/api/admin/v1/plugins/toggle', {
         method: 'POST',
@@ -1543,12 +1577,12 @@ export default function App() {
         body: JSON.stringify({ name: id, enabled: !p.enabled }),
       })
       const data = (await res.json()) as PluginsMutationResponse
-      if (Array.isArray(data.plugins)) {
-        setWasmPlugins(data.plugins)
-      }
+      applyPluginsMutationResponse(data)
       notify('success', `${!p.enabled ? 'Enabled' : 'Disabled'} plugin ${p.name}`)
     } catch (err) {
       notify('error', `Toggle failed: ${formatErrorMessage(err)}`)
+    } finally {
+      setTogglingPlugin('')
     }
   }
 
@@ -1559,9 +1593,7 @@ export default function App() {
         method: 'DELETE',
       })
       const data = (await res.json()) as PluginsMutationResponse
-      if (Array.isArray(data.plugins)) {
-        setWasmPlugins(data.plugins)
-      }
+      applyPluginsMutationResponse(data)
       notify('success', `Removed plugin ${p.name}`)
     } catch (err) {
       notify('error', `Uninstall failed: ${formatErrorMessage(err)}`)
@@ -1856,11 +1888,17 @@ export default function App() {
             wasmPlugins={wasmPlugins}
             registryPlugins={registryPlugins}
             loadingRegistry={loadingRegistry}
+            registryFetched={registryFetched}
+            registryError={registryError}
+            reloadingPlugins={reloadingPlugins}
+            togglingPlugin={togglingPlugin}
             installingPlugin={installingPlugin}
             desktopClients={desktopClients}
+            copiedKey={copiedKey}
+            onCopy={(v, l) => void handleCopy(v, l)}
             onReloadPlugins={() => void reloadPlugins()}
             onFetchRegistry={() => void fetchPluginRegistry()}
-            onInstallRegistryPlugin={(rp) => void installRegistryPlugin(rp)}
+            onInstallRegistryPlugin={installRegistryPlugin}
             onTogglePlugin={(p) => void togglePluginEnabled(p)}
             onUninstallPlugin={uninstallPlugin}
             onInjectClient={(id) => void injectClientTool(id)}

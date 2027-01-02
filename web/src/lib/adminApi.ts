@@ -8,6 +8,7 @@ import {
   type ModelConfig,
   type PricingSpec,
   type PricingSyncStatus,
+  type RegistryPlugin,
   type Tab,
   type UsageFilters,
   type UsageLog,
@@ -58,7 +59,14 @@ export interface ModelsUpsertResponse {
 }
 
 export interface PluginsMutationResponse {
+  plugin?: WASMPlugin
   plugins?: WASMPlugin[]
+  registry_plugins?: RegistryPlugin[]
+}
+
+export interface PluginsStatusResponse {
+  plugins: WASMPlugin[]
+  registry_plugins?: RegistryPlugin[]
 }
 
 export interface ChangeSecretResponse {
@@ -224,10 +232,16 @@ export async function fetchFilesStatus(
 export async function fetchPlugins(
   apiFetch: ApiFetchFn,
   opts?: ResourceFetchOptions,
-): Promise<WASMPlugin[]> {
+): Promise<PluginsStatusResponse> {
   const res = await apiFetch('/api/admin/v1/plugins', { signal: opts?.signal }, opts?.overrideSecret)
-  const json = (await res.json()) as { plugins?: WASMPlugin[] }
-  return json.plugins || []
+  const json = (await res.json()) as {
+    plugins?: WASMPlugin[]
+    registry_plugins?: RegistryPlugin[]
+  }
+  return {
+    plugins: json.plugins || [],
+    ...(Array.isArray(json.registry_plugins) ? { registry_plugins: json.registry_plugins } : {}),
+  }
 }
 
 export async function fetchDesktopClients(

@@ -30,6 +30,11 @@ func (m *Manager) registryHTTPClient(timeout time.Duration) *http.Client {
 	return newRegistryHTTPClient(timeout)
 }
 
+// SetRegistryClientFactory overrides the HTTP client factory used for registry fetches and downloads (for tests).
+func (m *Manager) SetRegistryClientFactory(fn func(timeout time.Duration) *http.Client) {
+	m.registryClientFactory = fn
+}
+
 func newRegistryHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
@@ -52,6 +57,99 @@ func newRegistryHTTPClient(timeout time.Duration) *http.Client {
 const maxPluginDownloadBytes = 32 << 20 // 32 MiB hard safety cap
 
 var validPluginIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+var validHostLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// sanitizeAllowedHosts trims, lowercases, deduplicates, and validates outbound HTTP hostnames.
+// Wildcards, schemes, paths, ports, userinfo, and SSRF-blocked IP literals are strictly rejected.
+func sanitizeAllowedHosts(hosts []string) ([]string, error) {
+	seen := make(map[string]bool, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, raw := range hosts {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if h == "" {
+			continue
+		}
+		if err := validateAllowedHost(h); err != nil {
+			return nil, err
+		}
+		if !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+func validateAllowedHost(host string) error {
+	if len(host) > 253 {
+		return fmt.Errorf("invalid allowed_host %q: hostname too long", host)
+	}
+	if strings.ContainsAny(host, "* \t\r\n/\\:@?#") {
+		return fmt.Errorf("invalid allowed_host %q: must be a bare hostname without wildcards, scheme, path, or port", host)
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("invalid allowed_host %q: loopback hostnames are not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if proxy.IsBlockedSSRFIP(ip) {
+			return fmt.Errorf("invalid allowed_host %q: private/loopback IP addresses are not allowed", host)
+		}
+		return nil
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return fmt.Errorf("invalid allowed_host %q: malformed hostname", host)
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if !validHostLabelRe.MatchString(label) {
+			return fmt.Errorf("invalid allowed_host %q: invalid DNS label %q", host, label)
+		}
+	}
+	return nil
+}
+
+func annotateRegistryPlugins(entries []RegistryPluginEntry, snapshot []PluginStatus) []RegistryPluginEntry {
+	installedByID := make(map[string]string, len(snapshot)*2)
+	for _, st := range snapshot {
+		key := strings.TrimSuffix(filepath.Base(st.File), ".wasm")
+		installedByID[strings.ToLower(key)] = strings.ToLower(st.SHA256)
+		installedByID[strings.ToLower(st.Name)] = strings.ToLower(st.SHA256)
+	}
+	out := make([]RegistryPluginEntry, len(entries))
+	for i, src := range entries {
+		p := src
+		p.Installed = false
+		p.UpdateAvailable = false
+		if len(src.Hooks) > 0 {
+			p.Hooks = append([]string(nil), src.Hooks...)
+		}
+		if len(src.AllowedHosts) > 0 {
+			p.AllowedHosts = append([]string(nil), src.AllowedHosts...)
+		}
+		if localSum, ok := installedByID[strings.ToLower(p.ID)]; ok {
+			p.Installed = true
+			if p.SHA256 != "" && localSum != "" && !strings.EqualFold(localSum, p.SHA256) {
+				p.UpdateAvailable = true
+			}
+		}
+		out[i] = p
+	}
+	return out
+}
+
+// CachedRegistryPlugins returns a freshly annotated copy of the last fetched registry index
+// against the current installed plugin snapshot, or nil if the registry has not been fetched yet.
+func (m *Manager) CachedRegistryPlugins() []RegistryPluginEntry {
+	m.registryMu.RLock()
+	cached := m.cachedRegistry
+	if cached == nil {
+		m.registryMu.RUnlock()
+		return nil
+	}
+	entries := append([]RegistryPluginEntry(nil), cached.Plugins...)
+	m.registryMu.RUnlock()
+	return annotateRegistryPlugins(entries, m.Snapshot())
+}
 
 // RegistryIndex matches GemMux/gemmux-plugins index.json schema v1.
 type RegistryIndex struct {
@@ -131,21 +229,16 @@ func (m *Manager) FetchRegistry(ctx context.Context, overrideURL string) (*Regis
 		return nil, fmt.Errorf("parse registry index: %w", err)
 	}
 
-	installedByID := make(map[string]string)
-	for _, st := range m.Snapshot() {
-		key := strings.TrimSuffix(filepath.Base(st.File), ".wasm")
-		installedByID[strings.ToLower(key)] = strings.ToLower(st.SHA256)
-		installedByID[strings.ToLower(st.Name)] = strings.ToLower(st.SHA256)
+	cachedCopy := &RegistryIndex{
+		SchemaVersion: idx.SchemaVersion,
+		GeneratedAt:   idx.GeneratedAt,
+		Plugins:       annotateRegistryPlugins(idx.Plugins, nil),
 	}
-	for i := range idx.Plugins {
-		p := &idx.Plugins[i]
-		if localSum, ok := installedByID[strings.ToLower(p.ID)]; ok {
-			p.Installed = true
-			if p.SHA256 != "" && localSum != "" && !strings.EqualFold(localSum, p.SHA256) {
-				p.UpdateAvailable = true
-			}
-		}
-	}
+	m.registryMu.Lock()
+	m.cachedRegistry = cachedCopy
+	m.registryMu.Unlock()
+
+	idx.Plugins = annotateRegistryPlugins(cachedCopy.Plugins, m.Snapshot())
 	return &idx, nil
 }
 
@@ -163,6 +256,15 @@ func (m *Manager) InstallFromRegistry(ctx context.Context, req InstallRequest) (
 	u, err := url.Parse(strings.TrimSpace(req.WASMURL))
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
 		return PluginStatus{}, fmt.Errorf("invalid wasm_url %q (HTTPS required)", req.WASMURL)
+	}
+
+	allowHTTP := req.AllowHTTP
+	var allowedHosts []string
+	if allowHTTP {
+		allowedHosts, err = sanitizeAllowedHosts(req.AllowedHosts)
+		if err != nil {
+			return PluginStatus{}, err
+		}
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -213,8 +315,8 @@ func (m *Manager) InstallFromRegistry(ctx context.Context, req InstallRequest) (
 		Enabled:      true,
 		SHA256:       actualSHA,
 		Hooks:        hooks,
-		AllowHTTP:    req.AllowHTTP,
-		AllowedHosts: req.AllowedHosts,
+		AllowHTTP:    allowHTTP,
+		AllowedHosts: allowedHosts,
 		Config:       req.Config,
 	}
 	sidecarJSON, err := json.MarshalIndent(sidecar, "", "  ")
@@ -229,19 +331,20 @@ func (m *Manager) InstallFromRegistry(ctx context.Context, req InstallRequest) (
 		return PluginStatus{}, err
 	}
 	// Persist admin-approved HTTP privileges into config.yaml so Reload trusts
-	// outbound host allowlists only from authoritative configuration.
-	if req.AllowHTTP {
-		_ = m.cfgMgr.Update(func(c *config.Config) error {
-			for i := range c.Plugins.Entries {
-				if filepath.Base(c.Plugins.Entries[i].File) == id+".wasm" {
-					c.Plugins.Entries[i] = sidecar
-					return nil
-				}
+	// outbound host allowlists only from authoritative configuration. If HTTP was
+	// disabled on reinstall/update, also update any existing config.yaml entry.
+	_ = m.cfgMgr.Update(func(c *config.Config) error {
+		for i := range c.Plugins.Entries {
+			if filepath.Base(c.Plugins.Entries[i].File) == id+".wasm" {
+				c.Plugins.Entries[i] = sidecar
+				return nil
 			}
+		}
+		if allowHTTP {
 			c.Plugins.Entries = append(c.Plugins.Entries, sidecar)
-			return nil
-		})
-	}
+		}
+		return nil
+	})
 	if err := m.Reload(ctx); err != nil {
 		return PluginStatus{}, err
 	}

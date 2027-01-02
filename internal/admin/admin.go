@@ -113,12 +113,23 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/admin/v1/desktop/restore", h.handleDesktopRestore)
 }
 
+func (h *Handler) pluginsStatusPayload(extra map[string]any) map[string]any {
+	payload := map[string]any{"plugins": h.wasm.Snapshot()}
+	if reg := h.wasm.CachedRegistryPlugins(); reg != nil {
+		payload["registry_plugins"] = reg
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	return payload
+}
+
 func (h *Handler) handlePluginsStatus(w http.ResponseWriter, _ *http.Request) {
 	if h.wasm == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"plugins": []any{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
@@ -130,7 +141,7 @@ func (h *Handler) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handlePluginsRegistry(w http.ResponseWriter, r *http.Request) {
@@ -161,7 +172,7 @@ func (h *Handler) handlePluginsInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugin": st, "plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(map[string]any{"plugin": st}))
 }
 
 func (h *Handler) handlePluginsToggle(w http.ResponseWriter, r *http.Request) {
@@ -181,7 +192,7 @@ func (h *Handler) handlePluginsToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handlePluginsDelete(w http.ResponseWriter, r *http.Request) {
@@ -194,7 +205,7 @@ func (h *Handler) handlePluginsDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handleDesktopClients(w http.ResponseWriter, _ *http.Request) {
