@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -82,6 +84,7 @@ type uploadSession struct {
 	magicChecked bool
 	expectedSize int64
 	received     int64
+	trackedBytes int64
 	tempPath     string
 	file         *os.File
 	hasher       hashWriter
@@ -99,8 +102,9 @@ type Manager struct {
 	proxyPool *proxy.Pool
 	vtxTrans  *vertex.Transport
 
-	sessMu   sync.Mutex
-	sessions map[string]*uploadSession
+	sessMu        sync.Mutex
+	sessions      map[string]*uploadSession
+	inFlightBytes atomic.Int64
 
 	sfGroup singleflight.Group
 
@@ -221,23 +225,57 @@ func (m *Manager) IngestReader(tokenID, displayName, declaredMIME string, r io.R
 	h := sha256.New()
 	mw := io.MultiWriter(tmpFile, h)
 	var totalBytes int64
+	var trackedBytes int64
+	defer func() {
+		if trackedBytes > 0 {
+			m.inFlightBytes.Add(-trackedBytes)
+		}
+	}()
 	if nHead > 0 {
+		if int64(nHead) > maxSize {
+			return resumable.FileResource{}, fmt.Errorf("%w: %d > %d bytes", ErrFileTooLarge, nHead, maxSize)
+		}
+		if err := m.ensureLocalCapacity(cfg, int64(nHead)); err != nil {
+			return resumable.FileResource{}, err
+		}
 		if _, err := mw.Write(headBuf); err != nil {
 			return resumable.FileResource{}, err
 		}
 		totalBytes += int64(nHead)
+		trackedBytes += int64(nHead)
+		m.inFlightBytes.Add(int64(nHead))
 	}
 	if readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-		copied, err := io.Copy(mw, io.LimitReader(r, maxSize-totalBytes+1))
-		if err != nil {
-			return resumable.FileResource{}, err
+		limited := io.LimitReader(r, maxSize-totalBytes+1)
+		buf := make([]byte, 64*1024)
+		for {
+			nr, rErr := limited.Read(buf)
+			if nr > 0 {
+				if totalBytes+int64(nr) > maxSize {
+					return resumable.FileResource{}, fmt.Errorf("%w: %d > %d bytes", ErrFileTooLarge, totalBytes+int64(nr), maxSize)
+				}
+				if err := m.ensureLocalCapacity(cfg, int64(nr)); err != nil {
+					return resumable.FileResource{}, err
+				}
+				if _, wErr := mw.Write(buf[:nr]); wErr != nil {
+					return resumable.FileResource{}, wErr
+				}
+				totalBytes += int64(nr)
+				trackedBytes += int64(nr)
+				m.inFlightBytes.Add(int64(nr))
+			}
+			if rErr == io.EOF {
+				break
+			}
+			if rErr != nil {
+				return resumable.FileResource{}, rErr
+			}
 		}
-		totalBytes += copied
 	}
 	if totalBytes > maxSize {
 		return resumable.FileResource{}, fmt.Errorf("%w: %d > %d bytes", ErrFileTooLarge, totalBytes, maxSize)
 	}
-	if err := m.ensureLocalCapacity(cfg, totalBytes); err != nil {
+	if err := m.ensureLocalCapacity(cfg, 0); err != nil {
 		return resumable.FileResource{}, err
 	}
 	if err := tmpFile.Close(); err != nil {
@@ -274,7 +312,8 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request, tokenID s
 			declMIME = meta.File.MIMEType
 		}
 
-		cfg := m.cfgMgr.Get().Files
+		fullCfg := m.cfgMgr.Get()
+		cfg := fullCfg.Files
 		if cmd.ContentLength > cfg.MaxFileBytes {
 			writeFileErr(w, http.StatusRequestEntityTooLarge, "file exceeds configured max_file_bytes")
 			return
@@ -285,6 +324,17 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request, tokenID s
 		}
 
 		sessID := strings.ReplaceAll(uuid.NewString(), "-", "")
+		uploadURL, urlErr := buildUploadURL(fullCfg.Server, r, sessID)
+		if urlErr != nil {
+			writeFileErr(w, http.StatusBadRequest, urlErr.Error())
+			return
+		}
+
+		if err := m.checkSessionCaps(cfg, tokenID); err != nil {
+			writeFileErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+
 		tmpFile, err := os.CreateTemp(cfg.TempDir, "resumable-"+sessID+"-*.part")
 		if err != nil {
 			writeFileErr(w, http.StatusInternalServerError, err.Error())
@@ -302,14 +352,16 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request, tokenID s
 			lastActive:   time.Now().UTC(),
 		}
 		m.sessMu.Lock()
+		if capErr := m.checkSessionCapsLocked(cfg, tokenID); capErr != nil {
+			m.sessMu.Unlock()
+			_ = tmpFile.Close()
+			_ = os.Remove(sess.tempPath)
+			writeFileErr(w, http.StatusTooManyRequests, capErr.Error())
+			return
+		}
 		m.sessions[sessID] = sess
 		m.sessMu.Unlock()
 
-		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-			scheme = "https"
-		}
-		uploadURL := fmt.Sprintf("%s://%s/upload/v1beta/files?upload_id=%s&uploadType=resumable", scheme, r.Host, sessID)
 		resumable.WriteStartResponse(w, uploadURL)
 		return
 	}
@@ -370,6 +422,15 @@ func (m *Manager) handleResumableSession(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		cfg := m.cfgMgr.Get().Files
+		incomingHint := r.ContentLength
+		if incomingHint < 0 {
+			incomingHint = 0
+		}
+		if err := m.ensureLocalCapacity(cfg, incomingHint); err != nil {
+			m.destroySessionLocked(sess)
+			writeFileErr(w, http.StatusInsufficientStorage, err.Error())
+			return
+		}
 		chunkReader := r.Body
 
 		// First-chunk 4KB magic-byte + MIME allowlist validation!
@@ -390,11 +451,18 @@ func (m *Manager) handleResumableSession(w http.ResponseWriter, r *http.Request,
 			sess.verifiedMIME = verified
 			sess.magicChecked = true
 			if n > 0 {
-				if _, err := io.MultiWriter(sess.file, sess.hasher.h).Write(head); err != nil {
-					writeFileErr(w, http.StatusInternalServerError, err.Error())
+				if capErr := m.ensureLocalCapacity(cfg, int64(n)); capErr != nil {
+					m.destroySessionLocked(sess)
+					writeFileErr(w, http.StatusInsufficientStorage, capErr.Error())
+					return
+				}
+				if _, wErr := io.MultiWriter(sess.file, sess.hasher.h).Write(head); wErr != nil {
+					writeFileErr(w, http.StatusInternalServerError, wErr.Error())
 					return
 				}
 				sess.received += int64(n)
+				sess.trackedBytes += int64(n)
+				m.inFlightBytes.Add(int64(n))
 			}
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				chunkReader = nil
@@ -405,18 +473,44 @@ func (m *Manager) handleResumableSession(w http.ResponseWriter, r *http.Request,
 		if sess.verifiedMIME == "application/pdf" && cfg.MaxPDFBytes > 0 && cfg.MaxPDFBytes < maxSize {
 			maxSize = cfg.MaxPDFBytes
 		}
+		if sess.received > maxSize {
+			m.destroySessionLocked(sess)
+			writeFileErr(w, http.StatusRequestEntityTooLarge, "file exceeds maximum allowed size")
+			return
+		}
 
 		if chunkReader != nil {
-			n, err := io.Copy(io.MultiWriter(sess.file, sess.hasher.h), io.LimitReader(chunkReader, maxSize-sess.received+1))
-			if err != nil {
-				writeFileErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			sess.received += n
-			if sess.received > maxSize {
-				m.destroySessionLocked(sess)
-				writeFileErr(w, http.StatusRequestEntityTooLarge, "file exceeds maximum allowed size")
-				return
+			mw := io.MultiWriter(sess.file, sess.hasher.h)
+			limited := io.LimitReader(chunkReader, maxSize-sess.received+1)
+			buf := make([]byte, 64*1024)
+			for {
+				nr, rErr := limited.Read(buf)
+				if nr > 0 {
+					if sess.received+int64(nr) > maxSize {
+						m.destroySessionLocked(sess)
+						writeFileErr(w, http.StatusRequestEntityTooLarge, "file exceeds maximum allowed size")
+						return
+					}
+					if capErr := m.ensureLocalCapacity(cfg, int64(nr)); capErr != nil {
+						m.destroySessionLocked(sess)
+						writeFileErr(w, http.StatusInsufficientStorage, capErr.Error())
+						return
+					}
+					if _, wErr := mw.Write(buf[:nr]); wErr != nil {
+						writeFileErr(w, http.StatusInternalServerError, wErr.Error())
+						return
+					}
+					sess.received += int64(nr)
+					sess.trackedBytes += int64(nr)
+					m.inFlightBytes.Add(int64(nr))
+				}
+				if rErr == io.EOF {
+					break
+				}
+				if rErr != nil {
+					writeFileErr(w, http.StatusInternalServerError, rErr.Error())
+					return
+				}
 			}
 		}
 	}
@@ -442,6 +536,10 @@ func (m *Manager) handleResumableSession(w http.ResponseWriter, r *http.Request,
 	m.sessMu.Unlock()
 
 	res, err := m.commitStagedFile(sess.tokenID, sess.displayName, verifiedMIME, sess.received, shaHex, sess.tempPath)
+	if sess.trackedBytes > 0 {
+		m.inFlightBytes.Add(-sess.trackedBytes)
+		sess.trackedBytes = 0
+	}
 	if err != nil {
 		_ = os.Remove(sess.tempPath)
 		writeFileErr(w, http.StatusInternalServerError, err.Error())
@@ -458,12 +556,127 @@ func (m *Manager) destroySessionLocked(sess *uploadSession) {
 	m.sessMu.Lock()
 	delete(m.sessions, sess.id)
 	m.sessMu.Unlock()
+	if sess.trackedBytes > 0 {
+		m.inFlightBytes.Add(-sess.trackedBytes)
+		sess.trackedBytes = 0
+	}
 	if sess.file != nil {
 		_ = sess.file.Close()
 	}
 	if sess.tempPath != "" {
 		_ = os.Remove(sess.tempPath)
 	}
+}
+
+const (
+	defaultMaxResumableSessions      = 64
+	defaultMaxTokenResumableSessions = 8
+)
+
+func (m *Manager) checkSessionCaps(cfg config.FilesConfig, tokenID string) error {
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	return m.checkSessionCapsLocked(cfg, tokenID)
+}
+
+func (m *Manager) checkSessionCapsLocked(cfg config.FilesConfig, tokenID string) error {
+	maxGlobal := cfg.MaxResumableSessions
+	if maxGlobal <= 0 {
+		maxGlobal = defaultMaxResumableSessions
+	}
+	maxPerToken := cfg.MaxTokenResumableSessions
+	if maxPerToken <= 0 {
+		maxPerToken = defaultMaxTokenResumableSessions
+	}
+	if len(m.sessions) >= maxGlobal {
+		return fmt.Errorf("active resumable upload session limit (%d) reached", maxGlobal)
+	}
+	if tokenID != "" {
+		var tokCount int
+		for _, s := range m.sessions {
+			if s.tokenID == tokenID {
+				tokCount++
+			}
+		}
+		if tokCount >= maxPerToken {
+			return fmt.Errorf("per-token resumable upload session limit (%d) reached", maxPerToken)
+		}
+	}
+	return nil
+}
+
+func buildUploadURL(srvCfg config.ServerConfig, r *http.Request, sessID string) (string, error) {
+	if base := strings.TrimSpace(srvCfg.PublicBaseURL); base != "" {
+		u, err := url.Parse(base)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return "", errors.New("invalid server.public_base_url configuration")
+		}
+		return fmt.Sprintf("%s/upload/v1beta/files?upload_id=%s&uploadType=resumable",
+			strings.TrimRight(base, "/"), url.QueryEscape(sessID)), nil
+	}
+
+	host, err := validateRequestHost(r.Host)
+	if err != nil {
+		return "", err
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if srvCfg.TrustProxyHeaders && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s/upload/v1beta/files?upload_id=%s&uploadType=resumable",
+		scheme, host, url.QueryEscape(sessID)), nil
+}
+
+// validateRequestHost strictly validates r.Host as host[:port] with no path,
+// query, fragment, whitespace, control characters, or userinfo.
+func validateRequestHost(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("missing Host header")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return "", errors.New("invalid Host header")
+		}
+	}
+	var hostname string
+	if h, port, err := net.SplitHostPort(raw); err == nil {
+		if h == "" || port == "" {
+			return "", errors.New("invalid Host header")
+		}
+		p, pErr := strconv.Atoi(port)
+		if pErr != nil || p < 1 || p > 65535 {
+			return "", errors.New("invalid Host header port")
+		}
+		hostname = h
+	} else if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		hostname = raw[1 : len(raw)-1]
+		if net.ParseIP(hostname) == nil {
+			return "", errors.New("invalid Host header IPv6 literal")
+		}
+		return raw, nil
+	} else if strings.Contains(raw, ":") {
+		return "", errors.New("invalid Host header")
+	} else {
+		hostname = raw
+	}
+
+	if net.ParseIP(hostname) != nil {
+		return raw, nil
+	}
+	if strings.HasPrefix(hostname, ".") || strings.HasSuffix(hostname, ".") || strings.Contains(hostname, "..") {
+		return "", errors.New("invalid Host header")
+	}
+	for i := 0; i < len(hostname); i++ {
+		c := hostname[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '.' {
+			return "", errors.New("invalid Host header")
+		}
+	}
+	return raw, nil
 }
 
 func (m *Manager) commitStagedFile(tokenID, displayName, mimeType string, sizeBytes int64, shaHex, tempPath string) (resumable.FileResource, error) {
@@ -828,6 +1041,7 @@ func (m *Manager) ensureLocalCapacity(cfg config.FilesConfig, incomingBytes int6
 	}
 	var currentBytes int64
 	_ = m.db.QueryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM file_entries WHERE local_evicted = 0`).Scan(&currentBytes)
+	currentBytes += m.inFlightBytes.Load()
 
 	highWatermark := int64(float64(cfg.MaxLocalBytes) * 0.85)
 	if currentBytes+incomingBytes <= highWatermark {
