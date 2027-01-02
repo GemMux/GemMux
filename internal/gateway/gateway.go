@@ -818,12 +818,11 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 		}
 	}
 
-	serviceTier, _ := vertexnorm.ExtractTopLevelStringField(sendBody, "service_tier")
+	serviceTier := ""
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Vertex-AI-LLM-Shared-Request-Type")), "priority") {
 		serviceTier = "priority"
-	}
-	if serviceTier == "" {
-		serviceTier = "standard"
+	} else if isBatchRoute(p) {
+		serviceTier = "batch"
 	}
 
 	// Honor token-level pinned_upstream when no stateful affinity pin overrides it.
@@ -1057,6 +1056,9 @@ func (g *Gateway) handleSuccessResponse(
 
 	// Extract usage & stateful resource ID from raw upstream JSON before translating.
 	usage := extractUsageMetrics(respBytes, upstreamModel, serviceTier, cand.IsFreeTier)
+	if usage.ServiceTier == "" {
+		usage.ServiceTier = "standard"
+	}
 	costMicro := g.catalog.CalculateCostMicroUSD(p.cfg, usage)
 
 	// Record stateful resource affinity if this created a new interaction/voice/agent/batch/cache/env.
@@ -1220,7 +1222,7 @@ func (g *Gateway) streamSSEResponse(
 		if bytes.HasPrefix(line, []byte("data:")) {
 			data := bytes.TrimSpace(line[5:])
 			if len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) {
-				u := extractUsageMetrics(data, upstreamModel, serviceTier, cand.IsFreeTier)
+				u := extractUsageMetrics(data, upstreamModel, "", cand.IsFreeTier)
 				mergeUsage(&aggUsage, u)
 
 				if p.recordResourceKind == "interaction" && recordedInteractionID == "" {
@@ -1303,6 +1305,9 @@ func (g *Gateway) streamSSEResponse(
 		}
 	}
 
+	if aggUsage.ServiceTier == "" {
+		aggUsage.ServiceTier = "standard"
+	}
 	costMicro := g.catalog.CalculateCostMicroUSD(p.cfg, aggUsage)
 	if !p.skipDeposit {
 		entry := ledger.UsageLogEntry{
@@ -1378,6 +1383,14 @@ func splitModelActionPath(path string) (model, action, prefix string) {
 		return path[:idx], path[idx+1:], prefix
 	}
 	return strings.Trim(path, "/"), "", prefix
+}
+
+func isBatchRoute(p dispatchPlan) bool {
+	if p.recordResourceKind == "batch" || p.statefulKind == "batch" {
+		return true
+	}
+	_, action, _ := splitModelActionPath(p.upstreamPath)
+	return strings.EqualFold(action, "batchGenerateContent") || strings.EqualFold(action, "asyncBatchEmbedContent")
 }
 
 func isStatefulCollectionCreate(path string) bool {

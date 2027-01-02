@@ -565,11 +565,11 @@ func (c *Catalog) CalculateCostMicroUSD(cfg *config.Config, m UsageMetrics) int6
 
 	tierMult := 1.0
 	switch strings.ToLower(strings.TrimSpace(m.ServiceTier)) {
-	case "flex", "batch":
+	case "flex", "batch", "on_demand_flex":
 		if spec.FlexMult > 0 {
 			tierMult = spec.FlexMult
 		}
-	case "priority":
+	case "priority", "on_demand_priority":
 		if spec.PriorityMult > 0 {
 			tierMult = spec.PriorityMult
 		}

@@ -81,3 +81,36 @@ func Test202612PricingCatalogAndVideoOutputSplit(t *testing.T) {
 		}
 	}
 }
+
+func TestCalculateCostMicroUSDServiceTierMultipliers(t *testing.T) {
+	cat := New()
+	// gemini-4-neon: InputPer1M = $3.00, FlexMult = 0.5 ($1.50), PriorityMult = 1.8 ($5.40)
+	cases := []struct {
+		tier string
+		want int64
+	}{
+		{tier: "", want: 3_000_000},
+		{tier: "standard", want: 3_000_000},
+		{tier: "on_demand", want: 3_000_000},
+		{tier: "ON_DEMAND", want: 3_000_000},
+		{tier: "unknown_tier", want: 3_000_000},
+		{tier: "flex", want: 1_500_000},
+		{tier: "batch", want: 1_500_000},
+		{tier: "on_demand_flex", want: 1_500_000},
+		{tier: "ON_DEMAND_FLEX", want: 1_500_000},
+		{tier: "priority", want: 5_400_000},
+		{tier: "on_demand_priority", want: 5_400_000},
+		{tier: "ON_DEMAND_PRIORITY", want: 5_400_000},
+	}
+
+	for _, tc := range cases {
+		got := cat.CalculateCostMicroUSD(nil, UsageMetrics{
+			Model:        "gemini-4-neon",
+			ServiceTier:  tc.tier,
+			PromptTokens: 1_000_000,
+		})
+		if got != tc.want {
+			t.Errorf("CalculateCostMicroUSD(tier=%q) = %d, want %d", tc.tier, got, tc.want)
+		}
+	}
+}
