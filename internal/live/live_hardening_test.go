@@ -595,3 +595,84 @@ func TestWebRTCWatchdogLiveBudgetReductionAndTokenDisableCutoff(t *testing.T) {
 		}
 	})
 }
+
+func TestWebRTCFailClosedOnEmptyTokenID(t *testing.T) {
+	var upstreamHits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"auth_tokens/should-not-mint"}`))
+	}))
+	defer up.Close()
+
+	env := newWebRTCTestEnv(t, up.URL, config.BudgetConfig{}, config.BudgetConfig{})
+	env.seedInteraction(t, "v1_owned")
+
+	// Seed an ownerless legacy interaction (TokenID == "").
+	if err := env.aff.PutSync(affinity.Record{
+		ResourceID:    "v1_ownerless",
+		ResourceKind:  "interaction",
+		BackendFamily: "aistudio",
+		ChannelID:     "ais-1",
+		ProjectID:     "p1",
+		KeyID:         "k1",
+		TokenID:       "",
+	}); err != nil {
+		t.Fatalf("seed ownerless affinity: %v", err)
+	}
+
+	cfg := env.cfgMgr.Get()
+	validTok := &cfg.Tokens[0]
+
+	// 1. HandleWebRTCAuthToken must return 404 when tok is nil, tok.ID is empty, or rec.TokenID is empty.
+	cases := []struct {
+		name          string
+		tok           *config.ClientToken
+		interactionID string
+	}{
+		{name: "nil token", tok: nil, interactionID: "v1_owned"},
+		{name: "empty token id", tok: &config.ClientToken{ID: "", Key: "gm-sk-empty", Enabled: true}, interactionID: "v1_owned"},
+		{name: "ownerless affinity record", tok: validTok, interactionID: "v1_ownerless"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions/"+tc.interactionID+"/auth_tokens", bytes.NewReader([]byte(`{}`)))
+			rec := httptest.NewRecorder()
+			env.h.HandleWebRTCAuthToken(rec, req, cfg, tc.tok, tc.interactionID)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("expected 404 for %s, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 2. resolveTokenState must return active=false for an empty tokenID.
+	if _, active, found := resolveTokenState(cfg, ""); active || found {
+		t.Fatalf("expected resolveTokenState(cfg, \"\") to return active=false, found=false; got active=%v found=%v", active, found)
+	}
+
+	// 3. HandleWebRTCSignaling must reject a lease with empty TokenID with HTTP 401.
+	env.h.leaseMu.Lock()
+	env.h.authLeases["auth_tokens/empty-tok"] = &authTokenLease{
+		AuthToken:     "auth_tokens/empty-tok",
+		InteractionID: "v1_owned",
+		TokenID:       "",
+		ChannelID:     "ais-1",
+		Candidate: scheduler.Candidate{
+			BackendFamily:   "aistudio",
+			ChannelID:       "ais-1",
+			AIStudioChannel: &cfg.Upstreams.AIStudio[0],
+			AIStudioKey:     &cfg.Upstreams.AIStudio[0].Keys[0],
+		},
+		Model:     "gemini-live-duplex-1",
+		ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+	}
+	env.h.leaseMu.Unlock()
+
+	sigRec := env.signalWebRTC("v1_owned", "auth_tokens/empty-tok")
+	if sigRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for WebRTC signaling with empty lease TokenID, got %d: %s", sigRec.Code, sigRec.Body.String())
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits for fail-closed WebRTC checks, got %d", upstreamHits.Load())
+	}
+}

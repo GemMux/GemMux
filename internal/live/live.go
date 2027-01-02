@@ -704,7 +704,7 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, interactionID string) {
 	cfg = h.currentConfig(cfg)
 	rec, ok := h.affinity.Get(interactionID)
-	if !ok || (tok != nil && rec.TokenID != "" && rec.TokenID != tok.ID) {
+	if !ok || tok == nil || tok.ID == "" || rec.TokenID == "" || rec.TokenID != tok.ID {
 		writeJSONErr(w, http.StatusNotFound, "interaction not found in GemMux affinity store")
 		return
 	}
@@ -724,14 +724,8 @@ func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	var tokenID string
-	var tokBudget config.BudgetConfig
-	if tok != nil {
-		tokenID = tok.ID
-		tokBudget = tok.Budget
-	} else {
-		tokenID = rec.TokenID
-	}
+	tokenID := tok.ID
+	tokBudget := tok.Budget
 	if liveBudget, active, found := resolveTokenState(cfg, tokenID); found {
 		if !active {
 			writeJSONErr(w, http.StatusUnauthorized, "client token has been revoked or disabled")
@@ -1017,10 +1011,7 @@ func (h *Handler) currentConfig(fallback *config.Config) *config.Config {
 }
 
 func resolveTokenState(cfg *config.Config, tokenID string) (config.BudgetConfig, bool, bool) {
-	if tokenID == "" {
-		return config.BudgetConfig{}, true, false
-	}
-	if cfg == nil {
+	if tokenID == "" || cfg == nil {
 		return config.BudgetConfig{}, false, false
 	}
 	for i := range cfg.Tokens {

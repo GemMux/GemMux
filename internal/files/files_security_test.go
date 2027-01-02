@@ -373,3 +373,82 @@ func TestSafeUploadURLGeneration(t *testing.T) {
 		t.Fatalf("expected public_base_url prefix, got %q", gotPubURL)
 	}
 }
+
+func TestFilesFailClosedOnEmptyTokenID(t *testing.T) {
+	mgr, db := newTestFilesManager(t, 10<<20)
+
+	// 1. Owned file vs empty caller tokenID.
+	resOwned, err := mgr.IngestReader("tok-a", "owned.txt", "text/plain", bytes.NewReader([]byte("owned payload")))
+	if err != nil {
+		t.Fatalf("ingest owned file: %v", err)
+	}
+	gmuxOwned := resOwned.Name[len("files/"):]
+
+	// 2. Legacy ownerless file (stored token_id == "").
+	resLegacy, err := mgr.IngestReader("tok-a", "legacy.txt", "text/plain", bytes.NewReader([]byte("legacy payload")))
+	if err != nil {
+		t.Fatalf("ingest legacy file: %v", err)
+	}
+	gmuxLegacy := resLegacy.Name[len("files/"):]
+	if _, err := db.Exec(`UPDATE file_entries SET token_id = '' WHERE gmux_id = ?`, gmuxLegacy); err != nil {
+		t.Fatalf("clear owner token_id: %v", err)
+	}
+
+	cand := scheduler.Candidate{BackendFamily: "aistudio", ProjectID: "p1"}
+
+	// ResolveForTokenCandidateWithModel must fail closed for empty caller or owner token_id.
+	if _, err := mgr.ResolveForTokenCandidateWithModel(context.Background(), "", gmuxOwned, cand, "gemini-4-neon"); err == nil {
+		t.Fatalf("expected ResolveForTokenCandidateWithModel with empty caller tokenID to fail")
+	}
+	if _, err := mgr.ResolveForTokenCandidateWithModel(context.Background(), "tok-a", gmuxLegacy, cand, "gemini-4-neon"); err == nil {
+		t.Fatalf("expected ResolveForTokenCandidateWithModel on ownerless file to fail")
+	}
+	if _, err := mgr.ResolveForTokenCandidateWithModel(context.Background(), "", gmuxLegacy, cand, "gemini-4-neon"); err == nil {
+		t.Fatalf("expected ResolveForTokenCandidateWithModel with empty caller and owner to fail")
+	}
+
+	// DeleteFileForToken must fail closed for empty caller or owner token_id.
+	if mgr.DeleteFileForToken(context.Background(), gmuxOwned, "") {
+		t.Fatalf("expected DeleteFileForToken with empty caller tokenID to return false")
+	}
+	if mgr.DeleteFileForToken(context.Background(), gmuxLegacy, "tok-a") {
+		t.Fatalf("expected DeleteFileForToken on ownerless file to return false")
+	}
+	if mgr.DeleteFileForToken(context.Background(), gmuxLegacy, "") {
+		t.Fatalf("expected DeleteFileForToken with empty caller and owner to return false")
+	}
+
+	// Owned file must still be intact for its owner after failed empty-token deletes.
+	okReq := httptest.NewRequest(http.MethodGet, "/v1beta/"+resOwned.Name, nil)
+	okRec := httptest.NewRecorder()
+	mgr.HandleFileMetadata(okRec, okReq, "tok-a")
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected owned file to remain accessible to owner, got %d", okRec.Code)
+	}
+
+	// handleResumableSession must fail closed for empty caller tokenID or ownerless session.
+	mgr.sessMu.Lock()
+	mgr.sessions["sess-owned"] = &uploadSession{id: "sess-owned", tokenID: "tok-a", lastActive: time.Now().UTC()}
+	mgr.sessions["sess-ownerless"] = &uploadSession{id: "sess-ownerless", tokenID: "", lastActive: time.Now().UTC()}
+	mgr.sessMu.Unlock()
+
+	for _, tc := range []struct {
+		name     string
+		uploadID string
+		tokenID  string
+	}{
+		{name: "empty caller on owned session", uploadID: "sess-owned", tokenID: ""},
+		{name: "non-empty caller on ownerless session", uploadID: "sess-ownerless", tokenID: "tok-a"},
+		{name: "empty caller on ownerless session", uploadID: "sess-ownerless", tokenID: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/upload/v1beta/files?upload_id="+tc.uploadID+"&uploadType=resumable", nil)
+			req.Header.Set("X-Goog-Upload-Command", "query")
+			rec := httptest.NewRecorder()
+			mgr.HandleUpload(rec, req, tc.tokenID)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("expected 404 for %s, got %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
