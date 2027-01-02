@@ -569,6 +569,7 @@ func (h *Handler) HandleWebSocket(w http.ResponseWriter, r *http.Request, cfg *c
 // HandleWebRTCAuthToken handles POST /v1beta/interactions/{id}/auth_tokens and DELETE .../auth_tokens/{token}.
 // Records the minted ephemeral token lease so WebRTC calls can be authenticated & monitored by Watchdog.
 func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, interactionID string) {
+	cfg = h.currentConfig(cfg)
 	rec, ok := h.affinity.Get(interactionID)
 	if !ok || (tok != nil && rec.TokenID != "" && rec.TokenID != tok.ID) {
 		writeJSONErr(w, http.StatusNotFound, "interaction not found in GemMux affinity store")
@@ -588,6 +589,33 @@ func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, 
 		writeJSONErr(w, http.StatusUnprocessableEntity,
 			"WebRTC direct mode is disabled on proxied channels (UDP RTP cannot traverse SOCKS5/HTTP proxy); connect via WSS /v1beta/interactions/live instead")
 		return
+	}
+
+	var tokenID string
+	var tokBudget config.BudgetConfig
+	if tok != nil {
+		tokenID = tok.ID
+		tokBudget = tok.Budget
+	} else {
+		tokenID = rec.TokenID
+	}
+	if liveBudget, active, found := resolveTokenState(cfg, tokenID); found {
+		if !active {
+			writeJSONErr(w, http.StatusUnauthorized, "client token has been revoked or disabled")
+			return
+		}
+		tokBudget = liveBudget
+	}
+	chBudget := resolveChannelBudget(cfg, cand, cand.ChannelID)
+
+	if r.Method == http.MethodPost && h.ledger != nil {
+		deposit := h.webrtcDepositMicroUSD(cfg, "gemini-live-duplex-1", cand.IsFreeTier)
+		mintLease, err := h.ledger.Reserve(tokenID, cand.ChannelID, deposit, false, tokBudget, chBudget)
+		if err != nil {
+			writeReserveErr(w, err)
+			return
+		}
+		defer mintLease.Release()
 	}
 
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -614,17 +642,11 @@ func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, 
 			authTok = minted.Name
 		}
 		if authTok != "" {
-			var chBudget config.BudgetConfig
-			if cand.VertexChannel != nil {
-				chBudget = cand.VertexChannel.Budget
-			} else if cand.AIStudioChannel != nil {
-				chBudget = cand.AIStudioChannel.Budget
-			}
 			lease := &authTokenLease{
 				AuthToken:     authTok,
 				InteractionID: interactionID,
-				TokenID:       tok.ID,
-				TokenBudget:   tok.Budget,
+				TokenID:       tokenID,
+				TokenBudget:   tokBudget,
 				ChannelID:     cand.ChannelID,
 				ChannelBudget: chBudget,
 				Candidate:     cand,
@@ -643,9 +665,11 @@ func (h *Handler) HandleWebRTCAuthToken(w http.ResponseWriter, r *http.Request, 
 }
 
 // HandleWebRTCSignaling handles POST /v1beta/interactions/{id}:webrtc, enforcing
-// proxy-aware gating and spawning a background Watchdog that revokes auth_tokens
-// and cancels the interaction upstream if budget or max duration is reached.
+// proxy-aware gating, pre-flight ledger reservation, and spawning a background Watchdog
+// that holds the concurrency lease and revokes auth_tokens / cancels the interaction
+// upstream if budget, token status, or max duration is reached.
 func (h *Handler) HandleWebRTCSignaling(w http.ResponseWriter, r *http.Request, cfg *config.Config, interactionID string) {
+	cfg = h.currentConfig(cfg)
 	authTok := strings.TrimSpace(r.URL.Query().Get("auth_token"))
 	if authTok == "" {
 		authTok = strings.TrimSpace(r.Header.Get("x-goog-api-key"))
@@ -659,7 +683,8 @@ func (h *Handler) HandleWebRTCSignaling(w http.ResponseWriter, r *http.Request, 
 		writeJSONErr(w, http.StatusForbidden, "auth_token is not bound to this interaction")
 		return
 	}
-	if !isClientTokenActive(cfg, lease.TokenID) {
+	tokBudget, active, _ := resolveTokenState(cfg, lease.TokenID)
+	if !active {
 		writeJSONErr(w, http.StatusUnauthorized, "client token has been revoked or disabled")
 		return
 	}
@@ -668,6 +693,24 @@ func (h *Handler) HandleWebRTCSignaling(w http.ResponseWriter, r *http.Request, 
 			"WebRTC UDP direct mode is disabled on proxied channels; use WSS /v1beta/interactions/live")
 		return
 	}
+
+	chBudget := resolveChannelBudget(cfg, lease.Candidate, lease.ChannelID)
+	var ledgerLease *ledger.Lease
+	if h.ledger != nil {
+		deposit := h.webrtcDepositMicroUSD(cfg, lease.Model, lease.Candidate.IsFreeTier)
+		var err error
+		ledgerLease, err = h.ledger.Reserve(lease.TokenID, lease.ChannelID, deposit, false, tokBudget, chBudget)
+		if err != nil {
+			writeReserveErr(w, err)
+			return
+		}
+	}
+	transferred := false
+	defer func() {
+		if !transferred && ledgerLease != nil {
+			ledgerLease.Release()
+		}
+	}()
 
 	sdpOffer, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	resp, err := h.forwardHTTP(r.Context(), lease.Candidate, http.MethodPost, r.URL.Path, r.URL.RawQuery, r.Header, sdpOffer)
@@ -679,7 +722,7 @@ func (h *Handler) HandleWebRTCSignaling(w http.ResponseWriter, r *http.Request, 
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		h.startWebRTCWatchdog(cfg, lease)
+		transferred = h.startWebRTCWatchdog(cfg, lease, ledgerLease)
 	}
 
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
@@ -689,7 +732,8 @@ func (h *Handler) HandleWebRTCSignaling(w http.ResponseWriter, r *http.Request, 
 	_, _ = w.Write(answer)
 }
 
-func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease) {
+func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease, ledgerLease *ledger.Lease) bool {
+	cfg = h.currentConfig(cfg)
 	sessCtx, cancel := context.WithCancel(context.Background())
 	sessID := "webrtc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:14]
 	now := time.Now().UTC()
@@ -705,12 +749,14 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 		cancel:        cancel,
 	}
 
-	// Deduplicate WebRTC watchdogs per interactionID so repeated signaling cannot double-bill.
+	// Deduplicate WebRTC watchdogs per interactionID so repeated signaling cannot double-bill
+	// or leak concurrency slots/deposits.
 	h.sessMu.Lock()
 	if _, exists := h.webrtcByInteract[lease.InteractionID]; exists {
 		h.sessMu.Unlock()
 		cancel()
-		return
+		ledgerLease.Release()
+		return false
 	}
 	h.sessions[state.sessionID] = state
 	h.webrtcByInteract[lease.InteractionID] = state.sessionID
@@ -719,6 +765,7 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 	h.wg.Add(1)
 	go func() {
 		defer h.wg.Done()
+		defer ledgerLease.Release()
 		defer func() {
 			h.sessMu.Lock()
 			delete(h.sessions, sessID)
@@ -729,7 +776,28 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 		}()
 		defer cancel()
 
+		settleSession := func(statusCode int) {
+			if ledgerLease == nil {
+				return
+			}
+			ledgerLease.Settle(ledger.UsageLogEntry{
+				RequestID:        sessID,
+				TokenID:          lease.TokenID,
+				ChannelID:        lease.ChannelID,
+				BackendFamily:    lease.Candidate.BackendFamily,
+				Model:            lease.Model,
+				ServiceTier:      "standard",
+				LiveAudioSeconds: time.Since(now).Seconds(),
+				CostMicroUSD:     0, // Already incrementally added to spend buckets on each pulse.
+				StatusCode:       statusCode,
+				LatencyMS:        time.Since(now).Milliseconds(),
+			})
+		}
+
 		pulse := time.Duration(cfg.Live.BillingPulseSec) * time.Second
+		if pulse <= 0 {
+			pulse = 15 * time.Second
+		}
 		maxDur := time.Duration(cfg.Live.MaxSessionMinutes) * time.Minute
 		ticker := time.NewTicker(pulse)
 		defer ticker.Stop()
@@ -762,12 +830,22 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 				return
 			case tickNow := <-ticker.C:
 				if pollFinished() {
+					settleSession(http.StatusOK)
 					return
 				}
 
+				liveCfg := h.currentConfig(cfg)
+				tokBudget, tokActive, _ := resolveTokenState(liveCfg, lease.TokenID)
+				if !tokActive {
+					h.revokeWebRTCUpstream(lease)
+					settleSession(http.StatusUnauthorized)
+					return
+				}
+				chBudget := resolveChannelBudget(liveCfg, lease.Candidate, lease.ChannelID)
+
 				deltaSec := tickNow.Sub(lastTick).Seconds()
 				lastTick = tickNow
-				deltaCost := h.catalog.CalculateCostMicroUSD(cfg, catalog.UsageMetrics{
+				deltaCost := h.catalog.CalculateCostMicroUSD(liveCfg, catalog.UsageMetrics{
 					Model:            lease.Model,
 					LiveAudioSeconds: deltaSec,
 					IsFreeTier:       lease.Candidate.IsFreeTier,
@@ -775,17 +853,111 @@ func (h *Handler) startWebRTCWatchdog(cfg *config.Config, lease *authTokenLease)
 				budgetHit := false
 				if deltaCost > 0 {
 					state.settledMicro.Add(deltaCost)
-					budgetHit = h.ledger.RecordIncrementalSpend(lease.TokenID, lease.ChannelID, deltaCost, lease.TokenBudget, lease.ChannelBudget)
+					if h.ledger != nil {
+						budgetHit = h.ledger.RecordIncrementalSpend(lease.TokenID, lease.ChannelID, deltaCost, tokBudget, chBudget)
+					}
 				}
 
-				if budgetHit || (maxDur > 0 && tickNow.Sub(now) >= maxDur) {
+				liveMaxDur := maxDur
+				if liveCfg != nil && liveCfg.Live.MaxSessionMinutes > 0 {
+					liveMaxDur = time.Duration(liveCfg.Live.MaxSessionMinutes) * time.Minute
+				}
+				if budgetHit || (liveMaxDur > 0 && tickNow.Sub(now) >= liveMaxDur) {
 					// Remote WebRTC hard cutoff: revoke ephemeral auth_token + cancel interaction upstream!
 					h.revokeWebRTCUpstream(lease)
+					settleSession(http.StatusOK)
 					return
 				}
 			}
 		}
 	}()
+	return true
+}
+
+func (h *Handler) currentConfig(fallback *config.Config) *config.Config {
+	if h != nil && h.cfgMgr != nil {
+		if liveCfg := h.cfgMgr.Get(); liveCfg != nil {
+			return liveCfg
+		}
+	}
+	return fallback
+}
+
+func resolveTokenState(cfg *config.Config, tokenID string) (config.BudgetConfig, bool, bool) {
+	if tokenID == "" {
+		return config.BudgetConfig{}, true, false
+	}
+	if cfg == nil {
+		return config.BudgetConfig{}, false, false
+	}
+	for i := range cfg.Tokens {
+		if cfg.Tokens[i].ID == tokenID {
+			return cfg.Tokens[i].Budget, cfg.Tokens[i].Enabled, true
+		}
+	}
+	return config.BudgetConfig{}, false, false
+}
+
+func resolveChannelBudget(cfg *config.Config, cand scheduler.Candidate, channelID string) config.BudgetConfig {
+	if cfg != nil && channelID != "" {
+		if cand.BackendFamily == "vertex" || cand.BackendFamily == "" {
+			for i := range cfg.Upstreams.Vertex {
+				if cfg.Upstreams.Vertex[i].ID == channelID {
+					return cfg.Upstreams.Vertex[i].Budget
+				}
+			}
+		}
+		if cand.BackendFamily != "vertex" {
+			for i := range cfg.Upstreams.AIStudio {
+				if cfg.Upstreams.AIStudio[i].ID == channelID {
+					return cfg.Upstreams.AIStudio[i].Budget
+				}
+			}
+		}
+	}
+	if cand.VertexChannel != nil {
+		return cand.VertexChannel.Budget
+	}
+	if cand.AIStudioChannel != nil {
+		return cand.AIStudioChannel.Budget
+	}
+	return config.BudgetConfig{}
+}
+
+func (h *Handler) webrtcDepositMicroUSD(cfg *config.Config, model string, isFreeTier bool) int64 {
+	if isFreeTier {
+		return 0
+	}
+	if model == "" {
+		model = "gemini-live-duplex-1"
+	}
+	var override *config.PricingOverride
+	var depositOverride *float64
+	if cfg != nil {
+		for i := range cfg.Models {
+			if strings.EqualFold(cfg.Models[i].UpstreamModel, model) || strings.EqualFold(cfg.Models[i].ID, model) {
+				override = cfg.Models[i].Pricing
+				depositOverride = cfg.Models[i].DepositUSD
+				break
+			}
+		}
+	}
+	if depositOverride != nil && *depositOverride >= 0 {
+		return catalog.USDToMicro(*depositOverride)
+	}
+	if h.catalog == nil {
+		return 0
+	}
+	spec := h.catalog.PricingFor(model, override)
+	return catalog.USDToMicro(spec.DepositUSD)
+}
+
+func writeReserveErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, ledger.ErrBudgetExceeded) || errors.Is(err, ledger.ErrConcurrencyExceeded) {
+		writeJSONErr(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	writeJSONErr(w, http.StatusServiceUnavailable, err.Error())
 }
 
 func (h *Handler) revokeLocalAuthToken(interactionID, reqPath string) {
@@ -804,18 +976,6 @@ func (h *Handler) revokeLocalAuthToken(interactionID, reqPath string) {
 		}
 	}
 	h.leaseMu.Unlock()
-}
-
-func isClientTokenActive(cfg *config.Config, tokenID string) bool {
-	if tokenID == "" {
-		return true
-	}
-	for i := range cfg.Tokens {
-		if cfg.Tokens[i].ID == tokenID {
-			return cfg.Tokens[i].Enabled
-		}
-	}
-	return false
 }
 
 func (h *Handler) revokeWebRTCUpstream(lease *authTokenLease) {
