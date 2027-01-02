@@ -103,7 +103,7 @@ func TestLiveWebSocketProxyAndProxiedWebRTCGating(t *testing.T) {
 
 	// 3. Verify WebRTC auth_tokens is rejected with 422 when channel uses proxy_url!
 	_ = aff.PutSync(affinity.Record{
-		ResourceID: "v1_proxied_inter", ResourceKind: "interaction",
+		ResourceID: "v1_proxied_inter", ResourceKind: "interaction", TokenID: tok.ID,
 		BackendFamily: "aistudio", ChannelID: "ais-proxied", ProjectID: "p-proxy", KeyID: "kp",
 	})
 	_ = cfgMgr.Update(func(c *config.Config) error {

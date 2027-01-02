@@ -346,7 +346,7 @@ func (m *Manager) handleResumableSession(w http.ResponseWriter, r *http.Request,
 	m.sessMu.Lock()
 	sess, ok := m.sessions[uploadID]
 	m.sessMu.Unlock()
-	if !ok || (tokenID != "" && sess.tokenID != "" && sess.tokenID != tokenID) {
+	if !ok || tokenID == "" || sess.tokenID == "" || sess.tokenID != tokenID {
 		writeFileErr(w, http.StatusNotFound, "resumable upload session not found or expired")
 		return
 	}
@@ -569,23 +569,12 @@ func (m *Manager) HandleFileMetadata(w http.ResponseWriter, r *http.Request, tok
 	}
 }
 
-// ResolveForCandidate lazily streams a staged gmux_* file to the chosen upstream
-// (AI Studio Project Files API or Vertex GCS Bucket) under a singleflight.Group
-// lock so concurrent requests never upload the same file twice, and returns both
-// the resolved upstream URI and the exact persisted MIMEType for Vertex backfill.
-func (m *Manager) ResolveForCandidate(ctx context.Context, gmuxID string, cand scheduler.Candidate) (vertexnorm.FileResolution, error) {
-	return m.ResolveForTokenCandidateWithModel(ctx, "", gmuxID, cand, "")
-}
-
-// ResolveForCandidateWithModel selects the region-matched Vertex GCS bucket
-// (using gcs_buckets[us|eu|global] with gcs_bucket fallback) for upstreamModel.
-func (m *Manager) ResolveForCandidateWithModel(ctx context.Context, gmuxID string, cand scheduler.Candidate, upstreamModel string) (vertexnorm.FileResolution, error) {
-	return m.ResolveForTokenCandidateWithModel(ctx, "", gmuxID, cand, upstreamModel)
-}
-
-// ResolveForTokenCandidateWithModel enforces tenant token_id ownership when tokenID is
-// non-empty before lazily streaming a staged gmux_* file to the chosen upstream candidate.
+// ResolveForTokenCandidateWithModel enforces strict tenant token_id ownership before
+// lazily streaming a staged gmux_* file to the chosen upstream candidate.
 func (m *Manager) ResolveForTokenCandidateWithModel(ctx context.Context, tokenID, gmuxID string, cand scheduler.Candidate, upstreamModel string) (vertexnorm.FileResolution, error) {
+	if tokenID == "" {
+		return vertexnorm.FileResolution{}, fmt.Errorf("virtual file %q not found or expired", gmuxID)
+	}
 	now := time.Now().UTC()
 
 	var ownerToken, mimeType, localPath string
@@ -598,7 +587,7 @@ func (m *Manager) ResolveForTokenCandidateWithModel(ctx context.Context, tokenID
 	if err != nil {
 		return vertexnorm.FileResolution{}, fmt.Errorf("virtual file %q not found or expired", gmuxID)
 	}
-	if tokenID != "" && ownerToken != "" && ownerToken != tokenID {
+	if ownerToken == "" || ownerToken != tokenID {
 		return vertexnorm.FileResolution{}, fmt.Errorf("virtual file %q not found or expired", gmuxID)
 	}
 	_, _ = m.db.Exec(`UPDATE file_entries SET last_accessed_at = ? WHERE gmux_id = ?`, now.Unix(), gmuxID)
@@ -915,11 +904,14 @@ func validateUpstreamUploadURL(startURL, uploadURL string) error {
 
 // DeleteFileForToken deletes a virtual file only when owned by tokenID.
 func (m *Manager) DeleteFileForToken(ctx context.Context, gmuxID, tokenID string) bool {
+	if tokenID == "" {
+		return false
+	}
 	var owner string
 	if err := m.db.QueryRow(`SELECT token_id FROM file_entries WHERE gmux_id = ?`, gmuxID).Scan(&owner); err != nil {
 		return false
 	}
-	if tokenID != "" && owner != "" && owner != tokenID {
+	if owner == "" || owner != tokenID {
 		return false
 	}
 	m.DeleteFile(ctx, gmuxID)

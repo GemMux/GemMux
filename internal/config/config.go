@@ -516,8 +516,17 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	seenTokenIDs := make(map[string]bool)
 	seenTokens := make(map[string]bool)
-	for _, tok := range c.Tokens {
+	for i, tok := range c.Tokens {
+		tokID := strings.TrimSpace(tok.ID)
+		if tokID == "" {
+			return fmt.Errorf("client token at index %d has empty id", i)
+		}
+		if seenTokenIDs[tokID] {
+			return fmt.Errorf("duplicate client token id %q", tokID)
+		}
+		seenTokenIDs[tokID] = true
 		if strings.TrimSpace(tok.Key) == "" {
 			return fmt.Errorf("client token %q has empty key", tok.ID)
 		}
