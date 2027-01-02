@@ -7,8 +7,10 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -95,6 +97,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/admin/v1/upstreams/test", h.handleTestUpstream)
 	h.mux.HandleFunc("POST /api/admin/v1/upstreams/fetch-models", h.handleFetchModels)
 	h.mux.HandleFunc("POST /api/admin/v1/models/upsert", h.handleUpsertModel)
+	h.mux.HandleFunc("DELETE /api/admin/v1/models/{id}", h.handleDeleteModel)
 	h.mux.HandleFunc("POST /api/admin/v1/tokens", h.handleCreateToken)
 	h.mux.HandleFunc("DELETE /api/admin/v1/tokens/{id}", h.handleDeleteToken)
 	h.mux.HandleFunc("GET /api/admin/v1/files", h.handleFilesStatus)
@@ -1253,29 +1256,136 @@ func (h *Handler) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream channel not found"})
 }
 
+var errModelNotFound = errors.New("model not found")
+
+func normalizeModelBackends(backends []string) []string {
+	if len(backends) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(backends))
+	out := make([]string, 0, len(backends))
+	for _, b := range backends {
+		norm := strings.ToLower(strings.TrimSpace(b))
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (h *Handler) handleUpsertModel(w http.ResponseWriter, r *http.Request) {
-	var m config.ModelConfig
-	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&m); err != nil {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 128<<10))
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if strings.TrimSpace(m.ID) == "" {
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &rawFields); err != nil || rawFields == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body must be a JSON object"})
+		return
+	}
+	var m config.ModelConfig
+	if err := json.Unmarshal(rawBody, &m); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	m.ID = strings.TrimSpace(m.ID)
+	if m.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model id is required"})
 		return
 	}
-	if strings.TrimSpace(m.UpstreamModel) == "" {
-		m.UpstreamModel = m.ID
+	if m.DepositUSD != nil && (math.IsNaN(*m.DepositUSD) || math.IsInf(*m.DepositUSD, 0) || *m.DepositUSD < 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "deposit_usd must be a non-negative number"})
+		return
 	}
-	err := h.cfgMgr.Update(func(c *config.Config) error {
+	m.UpstreamModel = strings.TrimSpace(m.UpstreamModel)
+	m.Backends = normalizeModelBackends(m.Backends)
+
+	hasKey := func(k string) bool {
+		_, ok := rawFields[k]
+		return ok
+	}
+
+	err = h.cfgMgr.Update(func(c *config.Config) error {
 		for i := range c.Models {
 			if strings.EqualFold(c.Models[i].ID, m.ID) {
-				c.Models[i] = m
+				merged := c.Models[i]
+				if hasKey("upstream_model") {
+					if m.UpstreamModel != "" {
+						merged.UpstreamModel = m.UpstreamModel
+					} else {
+						merged.UpstreamModel = merged.ID
+					}
+				}
+				if hasKey("enabled") {
+					merged.Enabled = m.Enabled
+				}
+				if hasKey("backends") {
+					merged.Backends = m.Backends
+				}
+				if hasKey("deposit_usd") {
+					merged.DepositUSD = m.DepositUSD
+				}
+				if hasKey("supports_interactions") {
+					merged.SupportsInteractions = m.SupportsInteractions
+				}
+				if hasKey("supports_openai_compat") {
+					merged.SupportsOpenAICompat = m.SupportsOpenAICompat
+				}
+				if hasKey("pricing") {
+					merged.Pricing = m.Pricing
+				}
+				c.Models[i] = merged
 				return nil
 			}
+		}
+		if m.UpstreamModel == "" {
+			m.UpstreamModel = m.ID
 		}
 		c.Models = append(c.Models, m)
 		return nil
 	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": h.cfgMgr.Get().Models})
+}
+
+func (h *Handler) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model id is required"})
+		return
+	}
+	err := h.cfgMgr.Update(func(c *config.Config) error {
+		filtered := make([]config.ModelConfig, 0, len(c.Models))
+		found := false
+		for _, m := range c.Models {
+			if strings.EqualFold(m.ID, id) {
+				found = true
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		if !found {
+			return errModelNotFound
+		}
+		c.Models = filtered
+		return nil
+	})
+	if errors.Is(err, errModelNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
