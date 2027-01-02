@@ -119,6 +119,15 @@ export function useTheme(): { theme: ThemeMode; toggleTheme: () => void } {
   return { theme, toggleTheme }
 }
 
+export function formatByteSize(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return ''
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  const kb = bytes / 1024
+  if (kb < 1024) return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, '')} KB`
+  const mb = kb / 1024
+  return `${mb.toFixed(1).replace(/\.0$/, '')} MB`
+}
+
 export function computeLineDiffStats(before: string, after: string): {
   added: number
   removed: number

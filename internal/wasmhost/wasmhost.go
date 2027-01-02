@@ -143,6 +143,9 @@ type Manager struct {
 	plugins  []*compiledPlugin
 	hasReqJS bool
 
+	registryMu     sync.RWMutex
+	cachedRegistry *RegistryIndex
+
 	watcher *fsnotify.Watcher
 	stopCh  chan struct{}
 }

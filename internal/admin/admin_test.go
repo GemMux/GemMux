@@ -2,15 +2,20 @@ package admin
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gemmux/gemmux/internal/catalog"
 	"github.com/gemmux/gemmux/internal/config"
@@ -18,6 +23,7 @@ import (
 	"github.com/gemmux/gemmux/internal/ledger"
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
+	"github.com/gemmux/gemmux/internal/wasmhost"
 )
 
 const testAdminSecret = "test-admin-secret-01"
@@ -1141,5 +1147,180 @@ func TestAdminUsageFiltersAndPagination(t *testing.T) {
 	h.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid status_code, got %d", recBad.Code)
+	}
+}
+
+func TestAdminPluginsUnifiedStatusAndRegistrySync(t *testing.T) {
+	dir := t.TempDir()
+	wasmSrc := filepath.Join(dir, "dlp-mask-src.wasm")
+	cmd := exec.Command("go", "build", "-o", wasmSrc, "../../plugins/examples/dlp-mask")
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile wasip1 plugin: %v\n%s", err, string(out))
+	}
+	wasmBytes, err := os.ReadFile(wasmSrc)
+	if err != nil {
+		t.Fatalf("read wasm: %v", err)
+	}
+	sum := sha256.Sum256(wasmBytes)
+	validSHA := hex.EncodeToString(sum[:])
+
+	var regSrv *httptest.Server
+	regSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			_ = json.NewEncoder(w).Encode(wasmhost.RegistryIndex{
+				SchemaVersion: 1,
+				GeneratedAt:   "2026-12-28T00:00:00Z",
+				Plugins: []wasmhost.RegistryPluginEntry{
+					{
+						ID:           "dlp-mask",
+						Name:         "DLP Mask",
+						Version:      "1.0.0",
+						Description:  "Mask PII",
+						Hooks:        []string{"request_json"},
+						AllowHTTP:    true,
+						AllowedHosts: []string{"hooks.slack.com", "events.pagerduty.com"},
+						WASMURL:      regSrv.URL + "/dlp-mask.wasm",
+						SHA256:       validSHA,
+						SizeBytes:    int64(len(wasmBytes)),
+					},
+				},
+			})
+		case "/dlp-mask.wasm":
+			_, _ = w.Write(wasmBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer regSrv.Close()
+
+	cfgMgr, err := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	defer cfgMgr.Close()
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
+		c.Plugins.Dir = filepath.Join(dir, "plugins")
+		c.Plugins.RegistryURL = regSrv.URL + "/index.json"
+		return nil
+	}); err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	wm, err := wasmhost.New(context.Background(), cfgMgr)
+	if err != nil {
+		t.Fatalf("wasmhost.New: %v", err)
+	}
+	defer wm.Close(context.Background())
+	wm.SetRegistryClientFactory(func(time.Duration) *http.Client { return regSrv.Client() })
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+	h.AttachV03Modules(wm, nil)
+
+	doReq := func(method, path string, body []byte) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("X-Admin-Secret", testAdminSecret)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Before registry fetch, GET /api/admin/v1/plugins omits registry_plugins.
+	recBefore := doReq(http.MethodGet, "/api/admin/v1/plugins", nil)
+	if recBefore.Code != http.StatusOK {
+		t.Fatalf("GET /plugins: %d %s", recBefore.Code, recBefore.Body.String())
+	}
+	var rawBefore map[string]json.RawMessage
+	if err := json.Unmarshal(recBefore.Body.Bytes(), &rawBefore); err != nil {
+		t.Fatalf("decode before: %v", err)
+	}
+	if _, hasReg := rawBefore["registry_plugins"]; hasReg {
+		t.Fatalf("expected registry_plugins omitted before first fetch")
+	}
+
+	// 2. Fetch registry index to warm cache.
+	recReg := doReq(http.MethodGet, "/api/admin/v1/plugins/registry", nil)
+	if recReg.Code != http.StatusOK {
+		t.Fatalf("GET /plugins/registry: %d %s", recReg.Code, recReg.Body.String())
+	}
+
+	// 3. Install with restricted host subset returns unified plugins + registry_plugins (installed=true).
+	installBody, _ := json.Marshal(wasmhost.InstallRequest{
+		ID:           "dlp-mask",
+		Name:         "DLP Mask",
+		WASMURL:      regSrv.URL + "/dlp-mask.wasm",
+		SHA256:       validSHA,
+		Hooks:        []string{"request_json"},
+		AllowHTTP:    true,
+		AllowedHosts: []string{"hooks.slack.com"},
+	})
+	recInstall := doReq(http.MethodPost, "/api/admin/v1/plugins/install", installBody)
+	if recInstall.Code != http.StatusOK {
+		t.Fatalf("POST /plugins/install: %d %s", recInstall.Code, recInstall.Body.String())
+	}
+	var installResp struct {
+		Plugins         []wasmhost.PluginStatus        `json:"plugins"`
+		RegistryPlugins []wasmhost.RegistryPluginEntry `json:"registry_plugins"`
+	}
+	if err := json.Unmarshal(recInstall.Body.Bytes(), &installResp); err != nil {
+		t.Fatalf("decode install resp: %v", err)
+	}
+	if len(installResp.Plugins) != 1 || len(installResp.Plugins[0].AllowedHosts) != 1 || installResp.Plugins[0].AllowedHosts[0] != "hooks.slack.com" {
+		t.Fatalf("unexpected installed plugins: %+v", installResp.Plugins)
+	}
+	if len(installResp.RegistryPlugins) != 1 || !installResp.RegistryPlugins[0].Installed {
+		t.Fatalf("expected registry_plugins[0].installed=true on install, got %+v", installResp.RegistryPlugins)
+	}
+
+	// 4. Toggle and reload also include synchronized registry_plugins.
+	recToggle := doReq(http.MethodPost, "/api/admin/v1/plugins/toggle", []byte(`{"name":"dlp-mask","enabled":false}`))
+	if recToggle.Code != http.StatusOK {
+		t.Fatalf("POST /plugins/toggle: %d %s", recToggle.Code, recToggle.Body.String())
+	}
+	var toggleResp struct {
+		Plugins         []wasmhost.PluginStatus        `json:"plugins"`
+		RegistryPlugins []wasmhost.RegistryPluginEntry `json:"registry_plugins"`
+	}
+	_ = json.Unmarshal(recToggle.Body.Bytes(), &toggleResp)
+	if len(toggleResp.Plugins) != 1 || toggleResp.Plugins[0].Enabled || len(toggleResp.RegistryPlugins) != 1 || !toggleResp.RegistryPlugins[0].Installed {
+		t.Fatalf("unexpected toggle response: %+v", toggleResp)
+	}
+
+	recReload := doReq(http.MethodPost, "/api/admin/v1/plugins/reload", nil)
+	if recReload.Code != http.StatusOK {
+		t.Fatalf("POST /plugins/reload: %d %s", recReload.Code, recReload.Body.String())
+	}
+
+	// 5. Delete immediately returns plugins=[] and registry_plugins[0].installed=false.
+	recDel := doReq(http.MethodDelete, "/api/admin/v1/plugins/dlp-mask", nil)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("DELETE /plugins/dlp-mask: %d %s", recDel.Code, recDel.Body.String())
+	}
+	var delResp struct {
+		Plugins         []wasmhost.PluginStatus        `json:"plugins"`
+		RegistryPlugins []wasmhost.RegistryPluginEntry `json:"registry_plugins"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("decode delete resp: %v", err)
+	}
+	if len(delResp.Plugins) != 0 {
+		t.Fatalf("expected 0 plugins after delete, got %+v", delResp.Plugins)
+	}
+	if len(delResp.RegistryPlugins) != 1 || delResp.RegistryPlugins[0].Installed {
+		t.Fatalf("expected registry_plugins[0].installed=false after delete, got %+v", delResp.RegistryPlugins)
 	}
 }
