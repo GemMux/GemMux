@@ -19,10 +19,10 @@ github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=
 github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
-github.com/gemmux/cpa-translator v0.1.2 h1:8DxaskLe7B1BCYEF8OJEjQsbvi+C5lwm37J9JUf9ZCs=
-github.com/gemmux/cpa-translator v0.1.2/go.mod h1:HoVwES2qSCBI/eaTHzR+yvmzCEVJIU7K33plimeKEVk=
-github.com/gemmux/gemmux-sdk v1.0.2 h1:KPK+qxQWcfacrB+pUU9hvt40orc6r7FUDikEkeHU20U=
-github.com/gemmux/gemmux-sdk v1.0.2/go.mod h1:XieSpgZ/xLmZJZXqw62hdDH/5vDYaalzAwIavMKH0Zk=
+github.com/gemmux/cpa-translator v0.1.3 h1:duLCrWPwI0WMJllx8VsLAzLfsl+Sxt8wgZKBe0s0Nfw=
+github.com/gemmux/cpa-translator v0.1.3/go.mod h1:HoVwES2qSCBI/eaTHzR+yvmzCEVJIU7K33plimeKEVk=
+github.com/gemmux/gemmux-sdk v1.0.3 h1:kOagWb6ilU2xTuy92MjFERKE0pOADoBKUUwo2F5IBrA=
+github.com/gemmux/gemmux-sdk v1.0.3/go.mod h1:XieSpgZ/xLmZJZXqw62hdDH/5vDYaalzAwIavMKH0Zk=
 github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
 github.com/go-logr/logr v1.4.4 h1:tG4xh9yMsRCAiodLVTxyrkzSZ9+o0L1Kg/+cPVcbP/8=
 github.com/go-logr/logr v1.4.4/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=

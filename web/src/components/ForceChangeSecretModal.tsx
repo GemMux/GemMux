@@ -1,12 +1,24 @@
 import { useRef, useState } from 'react'
-import { KeyRound, LogOut, ShieldAlert } from 'lucide-react'
+import { Check, Copy, Eye, EyeOff, KeyRound, LogOut, ShieldAlert, Sparkles } from 'lucide-react'
 import { DEFAULT_ADMIN_SECRET } from '../types'
+import { copyToClipboard } from '../lib/format'
 import { useOverlayFocus } from '../lib/useOverlayFocus'
 
 interface ForceChangeSecretModalProps {
   open: boolean
   onSubmit: (newSecret: string) => Promise<void>
   onSignOut: () => void
+}
+
+function generateStrongSecret(length = 32): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_!@#%'
+  const bytes = new Uint8Array(length)
+  crypto.getRandomValues(bytes)
+  let out = ''
+  for (let i = 0; i < length; i++) {
+    out += alphabet[bytes[i] % alphabet.length]
+  }
+  return out
 }
 
 export function ForceChangeSecretModal({
@@ -16,6 +28,9 @@ export function ForceChangeSecretModal({
 }: ForceChangeSecretModalProps) {
   const [newSecret, setNewSecret] = useState('')
   const [confirmSecret, setConfirmSecret] = useState('')
+  const [revealed, setRevealed] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [copyWarning, setCopyWarning] = useState('')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -30,6 +45,29 @@ export function ForceChangeSecretModal({
   })
 
   if (!open) return null
+
+  const handleGenerate = () => {
+    const generated = generateStrongSecret(32)
+    setNewSecret(generated)
+    setConfirmSecret(generated)
+    setRevealed(true)
+    setCopied(false)
+    setCopyWarning('')
+    setError('')
+  }
+
+  const handleCopy = async () => {
+    const value = newSecret.trim()
+    if (!value) return
+    const ok = await copyToClipboard(value)
+    if (ok) {
+      setCopied(true)
+      setCopyWarning('')
+      window.setTimeout(() => setCopied(false), 2500)
+    } else {
+      setCopyWarning('Clipboard unavailable — reveal and save this secret manually before continuing.')
+    }
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -52,6 +90,9 @@ export function ForceChangeSecretModal({
       await onSubmit(trimmed)
       setNewSecret('')
       setConfirmSecret('')
+      setRevealed(false)
+      setCopied(false)
+      setCopyWarning('')
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -96,6 +137,38 @@ export function ForceChangeSecretModal({
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={handleGenerate}
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-500/10 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-500/20 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Generate Strong Secret
+            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setRevealed((v) => !v)}
+                aria-label={revealed ? 'Hide admin secret' : 'Reveal admin secret'}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-mono text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {revealed ? 'Hide' : 'Show'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                disabled={!newSecret.trim()}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-mono text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-40"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+
           <div className="space-y-1.5">
             <label
               htmlFor="new-admin-secret"
@@ -106,10 +179,13 @@ export function ForceChangeSecretModal({
             <input
               ref={newSecretInputRef}
               id="new-admin-secret"
-              type="password"
+              type={revealed ? 'text' : 'password'}
               autoComplete="new-password"
               value={newSecret}
-              onChange={(e) => setNewSecret(e.target.value)}
+              onChange={(e) => {
+                setNewSecret(e.target.value)
+                setCopied(false)
+              }}
               placeholder="Minimum 8 characters"
               className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#090d16] px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-50 placeholder-slate-400 focus:border-blue-600 dark:focus:border-blue-400"
             />
@@ -124,7 +200,7 @@ export function ForceChangeSecretModal({
             </label>
             <input
               id="confirm-admin-secret"
-              type="password"
+              type={revealed ? 'text' : 'password'}
               autoComplete="new-password"
               value={confirmSecret}
               onChange={(e) => setConfirmSecret(e.target.value)}
@@ -132,6 +208,15 @@ export function ForceChangeSecretModal({
               className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#090d16] px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-50 placeholder-slate-400 focus:border-blue-600 dark:focus:border-blue-400"
             />
           </div>
+
+          {copyWarning && (
+            <div
+              role="status"
+              className="rounded-md border border-amber-200 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-3 py-2 font-mono text-xs text-amber-800 dark:text-amber-200"
+            >
+              {copyWarning}
+            </div>
+          )}
 
           {error && (
             <div
@@ -143,8 +228,9 @@ export function ForceChangeSecretModal({
           )}
 
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            This atomically updates <code className="font-mono">server.admin_secret</code> in{' '}
-            <code className="font-mono">config.yaml</code> and refreshes your active console session.
+            Save this secret in your password manager before continuing. Submitting atomically
+            updates <code className="font-mono">server.admin_secret</code> in{' '}
+            <code className="font-mono">config.yaml</code> and unlocks the console.
           </p>
 
           <div className="flex items-center justify-between gap-3 pt-2">

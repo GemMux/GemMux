@@ -203,6 +203,10 @@ func (h *Handler) handleDesktopClients(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) handleDesktopInject(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackAdminRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "local CLI config injection is restricted to direct loopback (127.0.0.1 / ::1) requests"})
+		return
+	}
 	if h.injector == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "desktop injector unavailable"})
 		return
@@ -266,6 +270,10 @@ func (e *injectResolveError) Error() string {
 }
 
 func (h *Handler) handleDesktopRestore(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackAdminRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "local CLI config restoration is restricted to direct loopback (127.0.0.1 / ::1) requests"})
+		return
+	}
 	if h.injector == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "desktop injector unavailable"})
 		return
@@ -319,7 +327,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.clearAuthFailures(ip)
+	if h.isDefaultAdminSecret() && !isAllowedDuringSecretRotation(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":                    "default admin secret active; rotate server.admin_secret via POST /api/admin/v1/auth/change-secret first",
+			"must_change_admin_secret": true,
+		})
+		return
+	}
 	h.mux.ServeHTTP(w, r)
+}
+
+func isAllowedDuringSecretRotation(r *http.Request) bool {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/admin/v1/auth/status":
+		return true
+	case r.Method == http.MethodPost && r.URL.Path == "/api/admin/v1/auth/change-secret":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackAdminRequest(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get("Forwarded")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(clientIP(r), "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func (h *Handler) authorized(r *http.Request) bool {
@@ -772,6 +808,7 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 
 	savedLookup := req.AIStudio == nil
 	baseURLChanged := false
+	proxyURLChanged := false
 	if req.AIStudio != nil {
 		ch = *req.AIStudio
 		if existing != nil {
@@ -788,7 +825,11 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 				}
 				return u
 			}
+			normProxy := func(u string) string {
+				return strings.TrimSpace(config.ResolveSecretValue(u))
+			}
 			baseURLChanged = !strings.EqualFold(normBase(ch.BaseURL), normBase(existing.BaseURL))
+			proxyURLChanged = normProxy(ch.ProxyURL) != normProxy(existing.ProxyURL)
 
 			existingKeys := make(map[string]config.AIStudioKey, len(existing.Keys))
 			for _, k := range existing.Keys {
@@ -799,8 +840,8 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 			keysCopy := make([]config.AIStudioKey, len(ch.Keys))
 			for idx, k := range ch.Keys {
 				// Never restore a saved redacted API key when the draft changed base_url
-				// (prevents exfiltrating a saved credential to an untrusted probe host).
-				if k.APIKey == RedactedSecret && !baseURLChanged {
+				// or proxy_url (prevents exfiltrating a saved credential to an untrusted host/proxy).
+				if k.APIKey == RedactedSecret && !baseURLChanged && !proxyURLChanged {
 					if prev, ok := existingKeys[k.ID]; ok {
 						k.APIKey = prev.APIKey
 					} else if idx < len(existing.Keys) {
@@ -878,6 +919,8 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 		errMsg := "API key is redacted; enter an API key to test"
 		if baseURLChanged {
 			errMsg = "base_url changed; re-enter the API key to probe a new endpoint"
+		} else if proxyURLChanged {
+			errMsg = "proxy_url changed; re-enter the API key to probe through a new proxy"
 		} else if savedLookup && ch.ID != "" {
 			h.scheduler.ReportProbeFailure(cand, errMsg)
 		}
@@ -986,17 +1029,21 @@ func (h *Handler) probeVertex(w http.ResponseWriter, r *http.Request, cfg *confi
 	}
 
 	savedLookup := req.Vertex == nil
+	proxyURLChanged := false
 	if req.Vertex != nil {
 		ch = *req.Vertex
 		if existing != nil {
 			if restoredProxy, err := restoreSanitizedURL(ch.ProxyURL, existing.ProxyURL, "proxy_url"); err == nil {
 				ch.ProxyURL = restoredProxy
 			}
-			if ch.ExpressAPIKey == RedactedSecret {
-				ch.ExpressAPIKey = existing.ExpressAPIKey
-			}
-			if ch.CredentialsJSON == RedactedSecret {
-				ch.CredentialsJSON = existing.CredentialsJSON
+			proxyURLChanged = strings.TrimSpace(config.ResolveSecretValue(ch.ProxyURL)) != strings.TrimSpace(config.ResolveSecretValue(existing.ProxyURL))
+			if !proxyURLChanged {
+				if ch.ExpressAPIKey == RedactedSecret {
+					ch.ExpressAPIKey = existing.ExpressAPIKey
+				}
+				if ch.CredentialsJSON == RedactedSecret {
+					ch.CredentialsJSON = existing.CredentialsJSON
+				}
 			}
 		}
 		// Expand ${ENV_VAR} / file:// references on unsaved draft probes.
@@ -1017,6 +1064,39 @@ func (h *Handler) probeVertex(w http.ResponseWriter, r *http.Request, cfg *confi
 
 	if strings.TrimSpace(ch.DefaultLocation) == "" {
 		ch.DefaultLocation = "global"
+	}
+	if !isValidVertexLocation(ch.DefaultLocation) {
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "vertex",
+			ChannelID: ch.ID,
+			KeyID:     "vertex-default",
+			Error:     "invalid default_location: must be a lowercase Google Cloud region label (e.g. global, us-central1)",
+		})
+		return
+	}
+	if proj := strings.TrimSpace(ch.ProjectID); proj != "" && !isValidVertexProjectID(proj) {
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "vertex",
+			ChannelID: ch.ID,
+			KeyID:     "vertex-default",
+			Error:     "invalid project_id format",
+		})
+		return
+	}
+	if proxyURLChanged && (ch.ExpressAPIKey == RedactedSecret || ch.CredentialsJSON == RedactedSecret) {
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "vertex",
+			ChannelID: ch.ID,
+			KeyID:     "vertex-default",
+			Error:     "proxy_url changed; re-enter Vertex credentials to probe through a new proxy",
+		})
+		return
 	}
 	if strings.TrimSpace(ch.AuthType) == "" {
 		switch {
@@ -1247,6 +1327,36 @@ func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func isValidVertexLocation(loc string) bool {
+	s := strings.TrimSpace(loc)
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		isHyphen := c == '-'
+		if !isLower && !isDigit && !isHyphen {
+			return false
+		}
+		if (i == 0 || i == len(s)-1) && isHyphen {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidVertexProjectID(proj string) bool {
+	if len(proj) == 0 || len(proj) > 128 {
+		return false
+	}
+	if strings.Contains(proj, "..") || strings.ContainsAny(proj, "/\\?#@ \t\r\n") {
+		return false
+	}
+	return true
 }
 
 func randomHex(nBytes int) string {

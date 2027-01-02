@@ -17,8 +17,8 @@ require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.16 // indirect
-	github.com/gemmux/cpa-translator v0.1.2 // indirect
-	github.com/gemmux/gemmux-sdk v1.0.2 // indirect
+	github.com/gemmux/cpa-translator v0.1.3 // indirect
+	github.com/gemmux/gemmux-sdk v1.0.3 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
@@ -51,7 +51,7 @@ require (
 	github.com/tidwall/gjson v1.22.2 // indirect
 	github.com/tidwall/match v1.2.3 // indirect
 	github.com/tidwall/pretty v1.3.2 // indirect
-	github.com/tidwall/sjson v1.2.12 // indirect
+	github.com/tidwall/sjson v1.2.13 // indirect
 	github.com/tkrajina/go-reflector v0.5.8 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
 	github.com/valyala/fasttemplate v1.2.2 // indirect

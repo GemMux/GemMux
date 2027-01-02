@@ -39,6 +39,7 @@ import {
   ResourceAbortRegistry,
   applyModelsToDashboard,
   applyTokensToDashboard,
+  fetchAuthStatus,
   fetchConfig,
   fetchConfigYAML,
   fetchDashboard,
@@ -78,6 +79,7 @@ export default function App() {
   })
   const [secretInput, setSecretInput] = useState<string>(secret)
   const [authed, setAuthed] = useState<boolean>(false)
+  const [mustChangeSecret, setMustChangeSecret] = useState<boolean>(false)
   const [authError, setAuthError] = useState<string>('')
 
   const [tab, setTab] = useState<Tab>(initialURL.current.tab)
@@ -169,6 +171,7 @@ export default function App() {
     sessionStorage.removeItem(ADMIN_SECRET_STORAGE_KEY)
     localStorage.removeItem(ADMIN_SECRET_STORAGE_KEY)
     setAuthed(false)
+    setMustChangeSecret(false)
     setSecret('')
     setSecretInput('')
     setCfg(null)
@@ -221,6 +224,22 @@ export default function App() {
       if (res.status === 401) {
         clearSession()
         throw new Error('Admin secret rejected (401)')
+      }
+      if (res.status === 403) {
+        const text = await res.text()
+        try {
+          const parsed = JSON.parse(text) as { must_change_admin_secret?: boolean; error?: string }
+          if (parsed.must_change_admin_secret) {
+            setMustChangeSecret(true)
+            setAuthed(true)
+            throw new Error(parsed.error || 'Default admin secret rotation required')
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof Error && parseErr.message !== text) {
+            throw parseErr
+          }
+        }
+        throw new Error(text || 'HTTP 403')
       }
       if (!res.ok) {
         const text = await res.text()
@@ -407,11 +426,23 @@ export default function App() {
 
   const bootstrapSession = useCallback(
     async (activeTab: Tab, overrideSecret?: string) => {
-      const resources = getTabResources(activeTab, { includeDashboard: true })
+      globalLoadingCountRef.current += 1
+      setLoading(true)
       try {
+        // Check /auth/status first so default-secret logins enter the standalone
+        // rotation gate without firing privileged API calls or mounting the console.
+        const status = await fetchAuthStatus(apiFetch, { overrideSecret })
+        if (status.must_change_admin_secret) {
+          setMustChangeSecret(true)
+          setAuthed(true)
+          setAuthError('')
+          return
+        }
+        setMustChangeSecret(false)
+        const resources = getTabResources(activeTab, { includeDashboard: true })
         const { aborted } = await loadResources(resources, {
           overrideSecret,
-          showGlobalLoading: true,
+          showGlobalLoading: false,
           notifyErrors: false,
         })
         if (aborted) return
@@ -422,9 +453,12 @@ export default function App() {
         if (isAbortError(err)) return
         const msg = formatErrorMessage(err)
         setAuthError(msg)
+      } finally {
+        globalLoadingCountRef.current = Math.max(0, globalLoadingCountRef.current - 1)
+        setLoading(globalLoadingCountRef.current > 0)
       }
     },
-    [loadResources],
+    [apiFetch, loadResources],
   )
 
   const refreshActiveTab = useCallback(
@@ -490,10 +524,10 @@ export default function App() {
       setYamlError('')
       setYamlLoading(false)
     }
-    if (!authed) return
+    if (!authed || mustChangeSecret) return
     if (lastLoadedTabRef.current === tab) return
     void refreshActiveTab(tab)
-  }, [authed, tab, refreshActiveTab])
+  }, [authed, mustChangeSecret, tab, refreshActiveTab])
 
   // Guard browser unload when YAML has unsaved edits
   useEffect(() => {
@@ -521,15 +555,15 @@ export default function App() {
 
   // Fetch usage logs on filter or pagination change
   useEffect(() => {
-    if (!authed || tab !== 'overview' || !usageQueryInitializedRef.current) return
+    if (!authed || mustChangeSecret || tab !== 'overview' || !usageQueryInitializedRef.current) return
     const nextPath = buildUsagePath(usageFilters, usageBeforeID)
     if (nextPath === lastFetchedUsagePathRef.current) return
     void fetchUsagePage(usageFilters, usageBeforeID)
-  }, [authed, tab, usageFilters, usageBeforeID, fetchUsagePage])
+  }, [authed, mustChangeSecret, tab, usageFilters, usageBeforeID, fetchUsagePage])
 
   // Optional 5-second overview auto-refresh (visibility-aware)
   useEffect(() => {
-    if (!authed || !autoRefresh || tab !== 'overview' || dashboard?.must_change_admin_secret) return
+    if (!authed || mustChangeSecret || !autoRefresh || tab !== 'overview' || dashboard?.must_change_admin_secret) return
     let intervalID: number | null = null
 
     const startPolling = () => {
@@ -565,7 +599,7 @@ export default function App() {
       stopPolling()
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [authed, autoRefresh, tab, dashboard?.must_change_admin_secret, refreshOverview])
+  }, [authed, mustChangeSecret, autoRefresh, tab, dashboard?.must_change_admin_secret, refreshOverview])
 
   useEffect(() => {
     if (tab !== 'overview') setSelectedUsage(null)
@@ -609,20 +643,33 @@ export default function App() {
       body: JSON.stringify({ current_secret: secret, new_secret: newSecret }),
     })
     const data = (await res.json()) as ChangeSecretResponse
+    const stillMustChange =
+      typeof data.must_change_admin_secret === 'boolean' ? data.must_change_admin_secret : false
     sessionStorage.setItem(ADMIN_SECRET_STORAGE_KEY, newSecret)
     setSecret(newSecret)
     setSecretInput(newSecret)
+    setMustChangeSecret(stillMustChange)
     setDashboard((prev) =>
       prev
         ? {
             ...prev,
-            must_change_admin_secret:
-              typeof data.must_change_admin_secret === 'boolean'
-                ? data.must_change_admin_secret
-                : false,
+            must_change_admin_secret: stillMustChange,
           }
         : prev,
     )
+    if (!stillMustChange) {
+      const resources = getTabResources(tab, { includeDashboard: true })
+      lastLoadedTabRef.current = tab
+      try {
+        await loadResources(resources, {
+          overrideSecret: newSecret,
+          showGlobalLoading: true,
+          notifyErrors: true,
+        })
+      } catch {
+        // Error toast already emitted by loadResources
+      }
+    }
     notify('success', 'Admin secret updated and saved atomically to config.yaml.')
   }
 
@@ -1476,6 +1523,19 @@ export default function App() {
     )
   }
 
+  // Standalone mandatory rotation gate: never mount Shell or underlying console controls behind it.
+  if (mustChangeSecret || Boolean(dashboard?.must_change_admin_secret)) {
+    return (
+      <div className="min-h-screen bg-[#f8fafc] dark:bg-[#090d16]">
+        <ForceChangeSecretModal
+          open
+          onSubmit={handleForcedSecretChange}
+          onSignOut={clearSession}
+        />
+      </div>
+    )
+  }
+
   const origin = window.location.origin
 
   return (
@@ -1654,12 +1714,6 @@ export default function App() {
       </Shell>
 
       <ConfirmDialog request={confirmReq} onClose={() => setConfirmReq(null)} />
-
-      <ForceChangeSecretModal
-        open={Boolean(dashboard?.must_change_admin_secret)}
-        onSubmit={handleForcedSecretChange}
-        onSignOut={clearSession}
-      />
     </>
   )
 }

@@ -66,6 +66,10 @@ export interface ChangeSecretResponse {
   must_change_admin_secret?: boolean
 }
 
+export interface AuthStatusResponse {
+  must_change_admin_secret: boolean
+}
+
 export const TAB_RESOURCES: Record<Tab, readonly AdminResourceKey[]> = {
   overview: ['dashboard', 'config', 'usage'],
   livefiles: ['live', 'files'],
@@ -128,6 +132,21 @@ export class ResourceAbortRegistry {
       controller.abort()
     }
     this.controllers.clear()
+  }
+}
+
+export async function fetchAuthStatus(
+  apiFetch: ApiFetchFn,
+  opts?: ResourceFetchOptions,
+): Promise<AuthStatusResponse> {
+  const res = await apiFetch(
+    '/api/admin/v1/auth/status',
+    { signal: opts?.signal },
+    opts?.overrideSecret,
+  )
+  const json = (await res.json()) as { must_change_admin_secret?: boolean }
+  return {
+    must_change_admin_secret: Boolean(json.must_change_admin_secret),
   }
 }
 

@@ -44,20 +44,28 @@ func newHardeningAdmin(t *testing.T, adminSecret string) (*Handler, *config.Mana
 func TestAdminDefaultSecretFlagAndChangeSecret(t *testing.T) {
 	h, _ := newHardeningAdmin(t, config.DefaultAdminSecret)
 
-	// Dashboard must flag must_change_admin_secret=true when using starter default.
-	req := httptest.NewRequest(http.MethodGet, "/api/admin/v1/dashboard", nil)
-	req.Header.Set("X-Admin-Secret", config.DefaultAdminSecret)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("dashboard status=%d body=%s", rec.Code, rec.Body.String())
+	// /auth/status MUST succeed and flag must_change_admin_secret=true.
+	stReq := httptest.NewRequest(http.MethodGet, "/api/admin/v1/auth/status", nil)
+	stReq.Header.Set("X-Admin-Secret", config.DefaultAdminSecret)
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"must_change_admin_secret":true`) {
+		t.Fatalf("auth/status status=%d body=%s", stRec.Code, stRec.Body.String())
 	}
-	var dash map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &dash); err != nil {
-		t.Fatalf("decode dashboard: %v", err)
-	}
-	if must, _ := dash["must_change_admin_secret"].(bool); !must {
-		t.Fatalf("expected must_change_admin_secret=true for default secret")
+
+	// Privileged routes MUST be gated with 403 until default secret is rotated.
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/admin/v1/dashboard"},
+		{http.MethodGet, "/api/admin/v1/config"},
+		{http.MethodPost, "/api/admin/v1/models/upsert"},
+	} {
+		req := httptest.NewRequest(route.method, route.path, strings.NewReader(`{}`))
+		req.Header.Set("X-Admin-Secret", config.DefaultAdminSecret)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"must_change_admin_secret":true`) {
+			t.Fatalf("expected 403 rotation gate for %s %s, got %d %s", route.method, route.path, rec.Code, rec.Body.String())
+		}
 	}
 
 	// Reject setting secret back to default or too short.
@@ -78,7 +86,7 @@ func TestAdminDefaultSecretFlagAndChangeSecret(t *testing.T) {
 		t.Fatalf("change-secret failed: %d %s", okRec.Code, okRec.Body.String())
 	}
 
-	// Old default must now fail; new secret must clear must_change_admin_secret.
+	// Old default must now fail; new secret must clear must_change_admin_secret and unlock /dashboard.
 	oldReq := httptest.NewRequest(http.MethodGet, "/api/admin/v1/auth/status", nil)
 	oldReq.Header.Set("X-Admin-Secret", config.DefaultAdminSecret)
 	oldRec := httptest.NewRecorder()
@@ -93,6 +101,14 @@ func TestAdminDefaultSecretFlagAndChangeSecret(t *testing.T) {
 	h.ServeHTTP(newRec, newReq)
 	if newRec.Code != http.StatusOK || !strings.Contains(newRec.Body.String(), `"must_change_admin_secret":false`) {
 		t.Fatalf("unexpected auth status after change: %d %s", newRec.Code, newRec.Body.String())
+	}
+
+	dashReq := httptest.NewRequest(http.MethodGet, "/api/admin/v1/dashboard", nil)
+	dashReq.Header.Set("X-Admin-Secret", "strong-admin-secret-999")
+	dashRec := httptest.NewRecorder()
+	h.ServeHTTP(dashRec, dashReq)
+	if dashRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /dashboard after rotation, got %d %s", dashRec.Code, dashRec.Body.String())
 	}
 }
 
@@ -188,5 +204,109 @@ func TestProbeAIStudioBlocksRedactedKeyExfiltrationAndExpandsDraftEnv(t *testing
 	}
 	if len(seenKeys) != 1 || seenKeys[0] != "AIzaSy-ENV-EXPANDED-9876" {
 		t.Fatalf("expected expanded env key on upstream probe, got %v", seenKeys)
+	}
+
+	// 3. Changing proxy_url while keeping api_key=__REDACTED__ MUST NOT restore saved secret.
+	proxySwapPayload, _ := json.Marshal(upstreamTestRequest{
+		Backend:   "aistudio",
+		ChannelID: "ais-saved",
+		AIStudio: &config.AIStudioChannel{
+			ID:       "ais-saved",
+			BaseURL:  "https://generativelanguage.googleapis.com",
+			ProxyURL: evilSrv.URL,
+			Keys:     []config.AIStudioKey{{ID: "k1", APIKey: RedactedSecret, Enabled: true}},
+		},
+	})
+	req3 := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/test", bytes.NewReader(proxySwapPayload))
+	req3.Header.Set("X-Admin-Secret", "strong-probe-secret")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if len(seenKeys) != 1 {
+		t.Fatalf("saved API key was sent across changed proxy_url: %v", seenKeys)
+	}
+	if !strings.Contains(rec3.Body.String(), "proxy_url changed") {
+		t.Fatalf("expected proxy_url changed warning, got %s", rec3.Body.String())
+	}
+}
+
+func TestProbeVertexValidatesLocationAndBlocksProxySwapSecretRestore(t *testing.T) {
+	h, cfgMgr := newHardeningAdmin(t, "strong-vtx-probe-secret")
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Upstreams.Vertex = []config.VertexChannel{
+			{
+				ID:              "vtx-saved",
+				Name:            "Saved Vertex",
+				Enabled:         true,
+				AuthType:        "express",
+				DefaultLocation: "us-central1",
+				ExpressAPIKey:   "vtx-real-saved-express-key",
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed vertex: %v", err)
+	}
+
+	// 1. Malformed location injection is rejected before contacting upstream.
+	badLoc, _ := json.Marshal(upstreamTestRequest{
+		Backend: "vertex",
+		Vertex: &config.VertexChannel{
+			ID:              "vtx-saved",
+			AuthType:        "express",
+			DefaultLocation: "us-central1.evil.example/x",
+			ExpressAPIKey:   RedactedSecret,
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/test", bytes.NewReader(badLoc))
+	req.Header.Set("X-Admin-Secret", "strong-vtx-probe-secret")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "invalid default_location") {
+		t.Fatalf("expected invalid default_location rejection, got %s", rec.Body.String())
+	}
+
+	// 2. Changing proxy_url with redacted secret refuses to replay saved ExpressAPIKey.
+	proxySwap, _ := json.Marshal(upstreamTestRequest{
+		Backend:   "vertex",
+		ChannelID: "vtx-saved",
+		Vertex: &config.VertexChannel{
+			ID:              "vtx-saved",
+			AuthType:        "express",
+			DefaultLocation: "us-central1",
+			ProxyURL:        "http://127.0.0.1:9999",
+			ExpressAPIKey:   RedactedSecret,
+		},
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/test", bytes.NewReader(proxySwap))
+	req2.Header.Set("X-Admin-Secret", "strong-vtx-probe-secret")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if !strings.Contains(rec2.Body.String(), "proxy_url changed") {
+		t.Fatalf("expected proxy_url changed rejection for Vertex probe, got %s", rec2.Body.String())
+	}
+}
+
+func TestAdminDesktopEndpointsRestrictedToLoopback(t *testing.T) {
+	h, _ := newHardeningAdmin(t, "strong-desktop-secret")
+
+	// Remote non-loopback caller is blocked with 403.
+	remoteReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/desktop/inject", strings.NewReader(`{"tool_id":"codex"}`))
+	remoteReq.RemoteAddr = "198.51.100.25:54321"
+	remoteReq.Header.Set("X-Admin-Secret", "strong-desktop-secret")
+	remoteRec := httptest.NewRecorder()
+	h.ServeHTTP(remoteRec, remoteReq)
+	if remoteRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for remote desktop inject, got %d %s", remoteRec.Code, remoteRec.Body.String())
+	}
+
+	// Reverse-proxied loopback caller with X-Forwarded-For is also blocked with 403.
+	proxiedReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/desktop/restore", strings.NewReader(`{"tool_id":"codex"}`))
+	proxiedReq.RemoteAddr = "127.0.0.1:54321"
+	proxiedReq.Header.Set("X-Forwarded-For", "203.0.113.9")
+	proxiedReq.Header.Set("X-Admin-Secret", "strong-desktop-secret")
+	proxiedRec := httptest.NewRecorder()
+	h.ServeHTTP(proxiedRec, proxiedReq)
+	if proxiedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for X-Forwarded-For desktop restore, got %d %s", proxiedRec.Code, proxiedRec.Body.String())
 	}
 }

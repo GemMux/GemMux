@@ -8,6 +8,7 @@ package desktop
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,13 +87,17 @@ func (inj *Injector) ListClients() []ClientToolStatus {
 			Name:       name,
 			ConfigPath: cfgPath,
 		}
-		if raw, err := os.ReadFile(cfgPath); err == nil {
-			st.Exists = true
-			st.Injected = isInjected(id, raw)
+		if err := rejectSymlink(cfgPath); err == nil {
+			if raw, err := os.ReadFile(cfgPath); err == nil {
+				st.Exists = true
+				st.Injected = isInjected(id, raw)
+			}
 		}
-		if _, err := os.Stat(bakPath); err == nil {
-			st.BackupAvailable = true
-			st.BackupPath = bakPath
+		if err := rejectSymlink(bakPath); err == nil {
+			if _, err := os.Lstat(bakPath); err == nil {
+				st.BackupAvailable = true
+				st.BackupPath = bakPath
+			}
 		}
 		out = append(out, st)
 	}
@@ -118,13 +123,31 @@ func (inj *Injector) Inject(toolID, baseURL, apiKey string) (ClientToolStatus, e
 	if baseURL == "" {
 		baseURL = "http://127.0.0.1:8080"
 	}
+	if err := validateInjectBaseURL(baseURL); err != nil {
+		return ClientToolStatus{}, err
+	}
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
 		return ClientToolStatus{}, fmt.Errorf("api_key is required")
 	}
+	if containsControlChars(apiKey) {
+		return ClientToolStatus{}, fmt.Errorf("api_key contains invalid control characters")
+	}
 
 	_, cfgPath, bakPath, err := inj.toolPath(toolID)
 	if err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(filepath.Dir(cfgPath)); err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(cfgPath); err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(inj.backupDir); err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(bakPath); err != nil {
 		return ClientToolStatus{}, err
 	}
 
@@ -160,6 +183,18 @@ func (inj *Injector) Inject(toolID, baseURL, apiKey string) (ClientToolStatus, e
 func (inj *Injector) Restore(toolID string) (ClientToolStatus, error) {
 	_, cfgPath, bakPath, err := inj.toolPath(toolID)
 	if err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(filepath.Dir(cfgPath)); err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(cfgPath); err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(inj.backupDir); err != nil {
+		return ClientToolStatus{}, err
+	}
+	if err := rejectSymlink(bakPath); err != nil {
 		return ClientToolStatus{}, err
 	}
 	raw, err := os.ReadFile(bakPath)
@@ -241,11 +276,11 @@ model_provider = "gemmux"
 
 [model_providers.gemmux]
 name = "GemMux"
-base_url = "%s/v1"
+base_url = %s
 wire_api = "responses"
-experimental_bearer_token = "%s"
+experimental_bearer_token = %s
 %s
-`, codexBeginMarker, baseURL, apiKey, codexEndMarker)
+`, codexBeginMarker, tomlQuoteBasicString(baseURL+"/v1"), tomlQuoteBasicString(apiKey), codexEndMarker)
 
 	if strings.TrimSpace(existing) == "" {
 		return []byte(block), nil
@@ -267,7 +302,13 @@ func buildGeminiAPIConfig(cfgPath, baseURL, apiKey string) ([]byte, error) {
 
 func atomicWriteFile(path string, content []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := rejectSymlink(dir); err != nil {
+		return err
+	}
+	if err := rejectSymlink(path); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".gemmux-inject-*.tmp")
@@ -294,4 +335,77 @@ func atomicWriteFile(path string, content []byte, perm os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
+}
+
+func validateInjectBaseURL(raw string) error {
+	if containsControlChars(raw) {
+		return fmt.Errorf("base_url contains invalid control characters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Host == "" {
+		return fmt.Errorf("invalid base_url %q", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return nil
+	default:
+		return fmt.Errorf("base_url scheme must be http or https")
+	}
+}
+
+func containsControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// tomlQuoteBasicString encodes s as a TOML basic string ("..."), escaping backslashes,
+// quotes, and control characters so untrusted values cannot break out into new keys/tables.
+func tomlQuoteBasicString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func rejectSymlink(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to access symlink path %q", path)
+	}
+	return nil
 }
