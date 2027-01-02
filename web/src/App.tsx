@@ -35,6 +35,8 @@ import {
   type WASMPlugin,
 } from './types'
 import { copyToClipboard, formatErrorMessage, isRedactedSecret, useTheme } from './lib/format'
+import { validateServiceAccountJSON } from './lib/serviceAccountValidation'
+import { useUpstreamDraft } from './lib/useUpstreamDraft'
 import {
   ResourceAbortRegistry,
   applyModelsToDashboard,
@@ -126,13 +128,9 @@ export default function App() {
   // Upstreams editor & discovery state
   const [fetchedModels, setFetchedModels] = useState<DiscoveredModel[]>([])
   const [fetchingCh, setFetchingCh] = useState<string>('')
-  const [aisEditor, setAisEditor] = useState<AIStudioEditorState | null>(null)
-  const [aisProbe, setAisProbe] = useState<ProbeBannerState | null>(null)
-  const [vtxEditor, setVtxEditor] = useState<VertexEditorState | null>(null)
-  const [vtxProbe, setVtxProbe] = useState<ProbeBannerState | null>(null)
+  const upstreamDraft = useUpstreamDraft()
   const [rowProbes, setRowProbes] = useState<Record<string, ProbeBannerState>>({})
   const [savingUpstream, setSavingUpstream] = useState<boolean>(false)
-  const [upstreamFormError, setUpstreamFormError] = useState<string>('')
 
   // Tokens & clipboard
   const [newlyCreatedToken, setNewlyCreatedToken] = useState<ClientToken | null>(null)
@@ -188,12 +186,8 @@ export default function App() {
     setRegistryPlugins([])
     setDesktopClients([])
     setFetchedModels([])
-    setAisEditor(null)
-    setAisProbe(null)
-    setVtxEditor(null)
-    setVtxProbe(null)
+    upstreamDraft.clearDraft()
     setRowProbes({})
-    setUpstreamFormError('')
     setNewlyCreatedToken(null)
     setToast(null)
     setAutoRefresh(false)
@@ -206,7 +200,7 @@ export default function App() {
     usageQueryInitializedRef.current = false
     lastFetchedUsagePathRef.current = ''
     lastLoadedTabRef.current = null
-  }, [])
+  }, [upstreamDraft.clearDraft])
 
   useEffect(() => {
     const registry = abortRegistryRef.current
@@ -621,6 +615,22 @@ export default function App() {
       })
       return
     }
+    if (upstreamDraft.isDirty) {
+      upstreamDraft.guardDiscard(
+        () => setTab(next),
+        setConfirmReq,
+        {
+          title: 'Leave Upstreams with unsaved changes?',
+          description:
+            'You have unsaved edits in the channel editor drawer. Switching tabs will discard those unsaved changes.',
+          confirmLabel: 'Discard & Switch',
+        },
+      )
+      return
+    }
+    if (upstreamDraft.draft && next !== 'upstreams') {
+      upstreamDraft.clearDraft()
+    }
     setTab(next)
   }
 
@@ -810,75 +820,120 @@ export default function App() {
   }
 
   const openNewAIStudioEditor = () => {
-    const nextIdx = (cfg?.upstreams.aistudio.length || 0) + 1
-    const defaultID = nextIdx === 1 ? 'aistudio-primary' : `aistudio-pool-${nextIdx}`
-    setTab('upstreams')
-    setVtxEditor(null)
-    setVtxProbe(null)
-    setUpstreamFormError('')
-    setAisProbe(null)
-    setAisEditor({
-      mode: 'create',
-      id: defaultID,
-      name: nextIdx === 1 ? 'AI Studio Primary' : `AI Studio Pool ${nextIdx}`,
-      enabled: true,
-      priority: '0',
-      base_url: 'https://generativelanguage.googleapis.com',
-      proxy_url: '',
-      keys: [
-        {
-          id: `${defaultID}-k1`,
-          api_key: '',
-          project_id: '',
-          tier: 'free',
-          enabled: true,
-          hasRedacted: false,
-        },
-      ],
-    })
-  }
-
-  const openEditAIStudioEditor = (ch: AIStudioChannelConfig) => {
-    setVtxEditor(null)
-    setVtxProbe(null)
-    setUpstreamFormError('')
-    setAisProbe(null)
-    setAisEditor({
-      mode: 'edit',
-      originalID: ch.id,
-      baseChannel: ch,
-      id: ch.id,
-      name: ch.name || ch.id,
-      enabled: ch.enabled,
-      priority: String(ch.priority ?? 0),
-      base_url: ch.base_url || 'https://generativelanguage.googleapis.com',
-      proxy_url: ch.proxy_url || '',
-      keys:
-        ch.keys.length > 0
-          ? ch.keys.map((k, idx) => ({
-              id: k.id || `${ch.id}-k${idx + 1}`,
-              api_key: isRedactedSecret(k.api_key) ? '' : k.api_key,
-              project_id: k.project_id || '',
-              tier: k.tier || (ch.priority === 0 ? 'free' : 'paid'),
-              enabled: k.enabled,
-              hasRedacted: k.api_key === REDACTED_SENTINEL,
-            }))
-          : [
+    upstreamDraft.guardDiscard(
+      () => {
+        const nextIdx = (cfg?.upstreams.aistudio.length || 0) + 1
+        const defaultID = nextIdx === 1 ? 'aistudio-primary' : `aistudio-pool-${nextIdx}`
+        setTab('upstreams')
+        upstreamDraft.openDraft({
+          kind: 'aistudio',
+          state: {
+            mode: 'create',
+            id: defaultID,
+            name: nextIdx === 1 ? 'AI Studio Primary' : `AI Studio Pool ${nextIdx}`,
+            enabled: true,
+            priority: '0',
+            base_url: 'https://generativelanguage.googleapis.com',
+            proxy_url: '',
+            keys: [
               {
-                id: `${ch.id}-k1`,
+                id: `${defaultID}-k1`,
                 api_key: '',
                 project_id: '',
-                tier: ch.priority === 0 ? 'free' : 'paid',
+                tier: 'free',
                 enabled: true,
                 hasRedacted: false,
               },
             ],
-    })
+            daily_usd: '',
+            monthly_usd: '',
+            max_concurrency: '',
+            max_bg_concurrency: '',
+          },
+        })
+      },
+      setConfirmReq,
+      {
+        title: 'Discard unsaved channel changes?',
+        description:
+          'You have unsaved edits in the current channel draft. Opening a new channel will discard those changes.',
+        confirmLabel: 'Discard & Switch',
+      },
+    )
+  }
+
+  const openEditAIStudioEditor = (ch: AIStudioChannelConfig) => {
+    upstreamDraft.guardDiscard(
+      () => {
+        upstreamDraft.openDraft({
+          kind: 'aistudio',
+          state: {
+            mode: 'edit',
+            originalID: ch.id,
+            baseChannel: ch,
+            id: ch.id,
+            name: ch.name || ch.id,
+            enabled: ch.enabled,
+            priority: String(ch.priority ?? 0),
+            base_url: ch.base_url || 'https://generativelanguage.googleapis.com',
+            proxy_url: ch.proxy_url || '',
+            keys:
+              ch.keys.length > 0
+                ? ch.keys.map((k, idx) => ({
+                    id: k.id || `${ch.id}-k${idx + 1}`,
+                    api_key: isRedactedSecret(k.api_key) ? '' : k.api_key,
+                    project_id: k.project_id || '',
+                    tier: k.tier || (ch.priority === 0 ? 'free' : 'paid'),
+                    enabled: k.enabled,
+                    hasRedacted: k.api_key === REDACTED_SENTINEL,
+                  }))
+                : [
+                    {
+                      id: `${ch.id}-k1`,
+                      api_key: '',
+                      project_id: '',
+                      tier: ch.priority === 0 ? 'free' : 'paid',
+                      enabled: true,
+                      hasRedacted: false,
+                    },
+                  ],
+            daily_usd: ch.budget?.daily_usd ? String(ch.budget.daily_usd) : '',
+            monthly_usd: ch.budget?.monthly_usd ? String(ch.budget.monthly_usd) : '',
+            max_concurrency: ch.budget?.max_concurrency ? String(ch.budget.max_concurrency) : '',
+            max_bg_concurrency: ch.budget?.max_bg_concurrency
+              ? String(ch.budget.max_bg_concurrency)
+              : '',
+          },
+        })
+      },
+      setConfirmReq,
+      {
+        title: 'Discard unsaved channel changes?',
+        description:
+          'You have unsaved edits in the current channel draft. Editing another channel will discard those changes.',
+        confirmLabel: 'Discard & Switch',
+      },
+    )
   }
 
   const buildAIStudioPayload = (ed: AIStudioEditorState): AIStudioChannelConfig => {
     const channelID = ed.id.trim()
     const priorityNum = Number.parseInt(ed.priority, 10)
+    const parseOptFloat = (s: string) => {
+      const n = Number.parseFloat(s)
+      return Number.isFinite(n) && n > 0 ? n : 0
+    }
+    const parseOptInt = (s: string) => {
+      const n = Number.parseInt(s, 10)
+      return Number.isFinite(n) && n > 0 ? n : 0
+    }
+    const nextBudget: ChannelBudgetConfig = {
+      ...(ed.baseChannel?.budget || {}),
+      daily_usd: parseOptFloat(ed.daily_usd),
+      monthly_usd: parseOptFloat(ed.monthly_usd),
+      max_concurrency: parseOptInt(ed.max_concurrency),
+      max_bg_concurrency: parseOptInt(ed.max_bg_concurrency),
+    }
     const keys: AIStudioKeyConfig[] = ed.keys.map((k, idx) => {
       const trimmedKey = k.api_key.trim()
       return {
@@ -898,133 +953,93 @@ export default function App() {
       base_url: ed.base_url.trim() || 'https://generativelanguage.googleapis.com',
       proxy_url: ed.proxy_url.trim(),
       keys,
-    }
-  }
-
-  const testAIStudioDraft = async () => {
-    if (!aisEditor) return
-    setUpstreamFormError('')
-    setAisProbe({ loading: true })
-    try {
-      const payload = buildAIStudioPayload(aisEditor)
-      const res = await apiFetch('/api/admin/v1/upstreams/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          backend: 'aistudio',
-          channel_id: aisEditor.originalID || payload.id,
-          aistudio: payload,
-        }),
-      })
-      const result: UpstreamProbeResult = await res.json()
-      setAisProbe({ loading: false, result })
-      if (result.ok && result.models && result.models.length > 0) {
-        setFetchedModels(result.models)
-      }
-    } catch (err) {
-      setAisProbe({ loading: false, error: formatErrorMessage(err) })
-    }
-  }
-
-  const saveAIStudioEditor = async () => {
-    if (!aisEditor || !cfg) return
-    const payload = buildAIStudioPayload(aisEditor)
-    if (!payload.id) {
-      setUpstreamFormError('Channel ID is required.')
-      return
-    }
-    if (payload.keys.length === 0 || payload.keys.every((k) => !k.api_key)) {
-      setUpstreamFormError('At least one API key is required.')
-      return
-    }
-    setSavingUpstream(true)
-    setUpstreamFormError('')
-    try {
-      const nextList =
-        aisEditor.mode === 'edit'
-          ? cfg.upstreams.aistudio.map((ch) => (ch.id === aisEditor.originalID ? payload : ch))
-          : [...cfg.upstreams.aistudio, payload]
-      const res = await apiFetch('/api/admin/v1/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ upstreams: { aistudio: nextList } }),
-      })
-      const updatedCfg = (await res.json()) as GemMuxConfig
-      setCfg(updatedCfg)
-      setAisEditor(null)
-      setAisProbe(null)
-      notify('success', `Saved AI Studio channel ${payload.id}`)
-      await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
-        () => {},
-      )
-    } catch (err) {
-      setUpstreamFormError(formatErrorMessage(err))
-    } finally {
-      setSavingUpstream(false)
+      budget: nextBudget,
     }
   }
 
   const openNewVertexEditor = () => {
-    const nextIdx = (cfg?.upstreams.vertex.length || 0) + 1
-    const defaultID = nextIdx === 1 ? 'vertex-prod' : `vertex-pool-${nextIdx}`
-    setTab('upstreams')
-    setAisEditor(null)
-    setAisProbe(null)
-    setUpstreamFormError('')
-    setVtxProbe(null)
-    setVtxEditor({
-      mode: 'create',
-      id: defaultID,
-      name: nextIdx === 1 ? 'Cloud Gemini Prod' : `Cloud Gemini Channel ${nextIdx}`,
-      enabled: true,
-      priority: '2',
-      project_id: '',
-      default_location: 'us-central1',
-      auth_type: 'service_account',
-      credentials_file: '',
-      credentials_json: '',
-      hasRedactedJSON: false,
-      express_api_key: '',
-      hasRedactedExpress: false,
-      proxy_url: '',
-      gcs_bucket: '',
-      daily_usd: '',
-      monthly_usd: '',
-      max_concurrency: '',
-      max_bg_concurrency: '',
-    })
+    upstreamDraft.guardDiscard(
+      () => {
+        const nextIdx = (cfg?.upstreams.vertex.length || 0) + 1
+        const defaultID = nextIdx === 1 ? 'vertex-prod' : `vertex-pool-${nextIdx}`
+        setTab('upstreams')
+        upstreamDraft.openDraft({
+          kind: 'vertex',
+          state: {
+            mode: 'create',
+            id: defaultID,
+            name: nextIdx === 1 ? 'Cloud Gemini Prod' : `Cloud Gemini Channel ${nextIdx}`,
+            enabled: true,
+            priority: '2',
+            project_id: '',
+            default_location: 'us-central1',
+            auth_type: 'service_account',
+            credentials_file: '',
+            credentials_json: '',
+            hasRedactedJSON: false,
+            express_api_key: '',
+            hasRedactedExpress: false,
+            proxy_url: '',
+            gcs_bucket: '',
+            daily_usd: '',
+            monthly_usd: '',
+            max_concurrency: '',
+            max_bg_concurrency: '',
+          },
+        })
+      },
+      setConfirmReq,
+      {
+        title: 'Discard unsaved channel changes?',
+        description:
+          'You have unsaved edits in the current channel draft. Opening a new channel will discard those changes.',
+        confirmLabel: 'Discard & Switch',
+      },
+    )
   }
 
   const openEditVertexEditor = (ch: VertexChannelConfig) => {
-    setAisEditor(null)
-    setAisProbe(null)
-    setUpstreamFormError('')
-    setVtxProbe(null)
-    const normAuth =
-      ch.auth_type === 'adc' || ch.auth_type === 'express' ? ch.auth_type : 'service_account'
-    setVtxEditor({
-      mode: 'edit',
-      originalID: ch.id,
-      baseChannel: ch,
-      id: ch.id,
-      name: ch.name || ch.id,
-      enabled: ch.enabled,
-      priority: String(ch.priority ?? 2),
-      project_id: ch.project_id || '',
-      default_location: ch.default_location || 'global',
-      auth_type: normAuth,
-      credentials_file: ch.credentials_file || '',
-      credentials_json: isRedactedSecret(ch.credentials_json) ? '' : ch.credentials_json || '',
-      hasRedactedJSON: ch.credentials_json === REDACTED_SENTINEL,
-      express_api_key: isRedactedSecret(ch.express_api_key) ? '' : ch.express_api_key || '',
-      hasRedactedExpress: ch.express_api_key === REDACTED_SENTINEL,
-      proxy_url: ch.proxy_url || '',
-      gcs_bucket: ch.gcs_bucket || '',
-      daily_usd: ch.budget?.daily_usd ? String(ch.budget.daily_usd) : '',
-      monthly_usd: ch.budget?.monthly_usd ? String(ch.budget.monthly_usd) : '',
-      max_concurrency: ch.budget?.max_concurrency ? String(ch.budget.max_concurrency) : '',
-      max_bg_concurrency: ch.budget?.max_bg_concurrency ? String(ch.budget.max_bg_concurrency) : '',
-    })
+    upstreamDraft.guardDiscard(
+      () => {
+        const normAuth =
+          ch.auth_type === 'adc' || ch.auth_type === 'express' ? ch.auth_type : 'service_account'
+        upstreamDraft.openDraft({
+          kind: 'vertex',
+          state: {
+            mode: 'edit',
+            originalID: ch.id,
+            baseChannel: ch,
+            id: ch.id,
+            name: ch.name || ch.id,
+            enabled: ch.enabled,
+            priority: String(ch.priority ?? 2),
+            project_id: ch.project_id || '',
+            default_location: ch.default_location || 'global',
+            auth_type: normAuth,
+            credentials_file: ch.credentials_file || '',
+            credentials_json: isRedactedSecret(ch.credentials_json) ? '' : ch.credentials_json || '',
+            hasRedactedJSON: ch.credentials_json === REDACTED_SENTINEL,
+            express_api_key: isRedactedSecret(ch.express_api_key) ? '' : ch.express_api_key || '',
+            hasRedactedExpress: ch.express_api_key === REDACTED_SENTINEL,
+            proxy_url: ch.proxy_url || '',
+            gcs_bucket: ch.gcs_bucket || '',
+            daily_usd: ch.budget?.daily_usd ? String(ch.budget.daily_usd) : '',
+            monthly_usd: ch.budget?.monthly_usd ? String(ch.budget.monthly_usd) : '',
+            max_concurrency: ch.budget?.max_concurrency ? String(ch.budget.max_concurrency) : '',
+            max_bg_concurrency: ch.budget?.max_bg_concurrency
+              ? String(ch.budget.max_bg_concurrency)
+              : '',
+          },
+        })
+      },
+      setConfirmReq,
+      {
+        title: 'Discard unsaved channel changes?',
+        description:
+          'You have unsaved edits in the current channel draft. Editing another channel will discard those changes.',
+        confirmLabel: 'Discard & Switch',
+      },
+    )
   }
 
   const buildVertexPayload = (ed: VertexEditorState): VertexChannelConfig => {
@@ -1079,45 +1094,120 @@ export default function App() {
     }
   }
 
-  const testVertexDraft = async () => {
-    if (!vtxEditor) return
-    setUpstreamFormError('')
-    setVtxProbe({ loading: true })
+  const testActiveDraft = async () => {
+    const active = upstreamDraft.draft
+    if (!active) return
+    if (active.kind === 'vertex' && active.state.auth_type === 'service_account') {
+      const validation = validateServiceAccountJSON(active.state.credentials_json)
+      if (validation.status === 'invalid') {
+        upstreamDraft.setFormError(validation.error)
+        return
+      }
+    }
+    upstreamDraft.setFormError('')
+    upstreamDraft.setProbe({ loading: true })
     try {
-      const payload = buildVertexPayload(vtxEditor)
-      const res = await apiFetch('/api/admin/v1/upstreams/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          backend: 'vertex',
-          channel_id: vtxEditor.originalID || payload.id,
-          vertex: payload,
-        }),
-      })
-      const result: UpstreamProbeResult = await res.json()
-      setVtxProbe({ loading: false, result })
+      if (active.kind === 'aistudio') {
+        const payload = buildAIStudioPayload(active.state)
+        const res = await apiFetch('/api/admin/v1/upstreams/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            backend: 'aistudio',
+            channel_id: active.state.originalID || payload.id,
+            aistudio: payload,
+          }),
+        })
+        const result: UpstreamProbeResult = await res.json()
+        upstreamDraft.setProbe({ loading: false, result })
+        if (result.ok && result.models && result.models.length > 0) {
+          setFetchedModels(result.models)
+        }
+      } else {
+        const payload = buildVertexPayload(active.state)
+        const res = await apiFetch('/api/admin/v1/upstreams/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            backend: 'vertex',
+            channel_id: active.state.originalID || payload.id,
+            vertex: payload,
+          }),
+        })
+        const result: UpstreamProbeResult = await res.json()
+        upstreamDraft.setProbe({ loading: false, result })
+      }
     } catch (err) {
-      setVtxProbe({ loading: false, error: formatErrorMessage(err) })
+      upstreamDraft.setProbe({ loading: false, error: formatErrorMessage(err) })
     }
   }
 
-  const saveVertexEditor = async () => {
-    if (!vtxEditor || !cfg) return
-    const payload = buildVertexPayload(vtxEditor)
+  const saveActiveDraft = async () => {
+    const active = upstreamDraft.draft
+    if (!active || !cfg) return
+    if (active.kind === 'aistudio') {
+      const payload = buildAIStudioPayload(active.state)
+      if (!payload.id) {
+        upstreamDraft.setFormError('Channel ID is required.')
+        return
+      }
+      if (payload.keys.length === 0 || payload.keys.every((k) => !k.api_key)) {
+        upstreamDraft.setFormError('At least one API key is required.')
+        return
+      }
+      setSavingUpstream(true)
+      upstreamDraft.setFormError('')
+      try {
+        const nextList =
+          active.state.mode === 'edit'
+            ? cfg.upstreams.aistudio.map((ch) =>
+                ch.id === active.state.originalID ? payload : ch,
+              )
+            : [...cfg.upstreams.aistudio, payload]
+        const res = await apiFetch('/api/admin/v1/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upstreams: { aistudio: nextList } }),
+        })
+        const updatedCfg = (await res.json()) as GemMuxConfig
+        setCfg(updatedCfg)
+        upstreamDraft.clearDraft()
+        notify('success', `Saved AI Studio channel ${payload.id}`)
+        await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
+          () => {},
+        )
+      } catch (err) {
+        upstreamDraft.setFormError(formatErrorMessage(err))
+      } finally {
+        setSavingUpstream(false)
+      }
+      return
+    }
+
+    if (active.state.auth_type === 'service_account') {
+      const validation = validateServiceAccountJSON(active.state.credentials_json)
+      if (validation.status === 'invalid') {
+        upstreamDraft.setFormError(validation.error)
+        return
+      }
+    }
+    const payload = buildVertexPayload(active.state)
     if (!payload.id) {
-      setUpstreamFormError('Channel ID is required.')
+      upstreamDraft.setFormError('Channel ID is required.')
       return
     }
     if (payload.auth_type !== 'express' && !payload.project_id) {
-      setUpstreamFormError('GCP Project ID is required for service_account and adc auth.')
+      upstreamDraft.setFormError('GCP Project ID is required for service_account and adc auth.')
       return
     }
     setSavingUpstream(true)
-    setUpstreamFormError('')
+    upstreamDraft.setFormError('')
     try {
       const nextList =
-        vtxEditor.mode === 'edit'
-          ? cfg.upstreams.vertex.map((ch) => (ch.id === vtxEditor.originalID ? payload : ch))
+        active.state.mode === 'edit'
+          ? cfg.upstreams.vertex.map((ch) =>
+              ch.id === active.state.originalID ? payload : ch,
+            )
           : [...cfg.upstreams.vertex, payload]
       const res = await apiFetch('/api/admin/v1/config', {
         method: 'PUT',
@@ -1126,17 +1216,29 @@ export default function App() {
       })
       const updatedCfg = (await res.json()) as GemMuxConfig
       setCfg(updatedCfg)
-      setVtxEditor(null)
-      setVtxProbe(null)
+      upstreamDraft.clearDraft()
       notify('success', `Saved Cloud Gemini (Vertex AI) channel ${payload.id}`)
       await loadResources(['dashboard'], { showGlobalLoading: false, notifyErrors: false }).catch(
         () => {},
       )
     } catch (err) {
-      setUpstreamFormError(formatErrorMessage(err))
+      upstreamDraft.setFormError(formatErrorMessage(err))
     } finally {
       setSavingUpstream(false)
     }
+  }
+
+  const requestCloseChannelDrawer = () => {
+    upstreamDraft.guardDiscard(
+      () => upstreamDraft.clearDraft(),
+      setConfirmReq,
+      {
+        title: 'Discard unsaved channel changes?',
+        description:
+          'You have unsaved edits in this channel draft. Closing the editor will discard them.',
+        confirmLabel: 'Discard Changes',
+      },
+    )
   }
 
   const testSavedChannel = async (backend: 'aistudio' | 'vertex', channelID: string) => {
@@ -1212,9 +1314,11 @@ export default function App() {
         })
         const updatedCfg = (await res.json()) as GemMuxConfig
         setCfg(updatedCfg)
-        if (aisEditor?.originalID === channelID) {
-          setAisEditor(null)
-          setAisProbe(null)
+        if (
+          upstreamDraft.draft?.kind === 'aistudio' &&
+          upstreamDraft.draft.state.originalID === channelID
+        ) {
+          upstreamDraft.clearDraft()
         }
       } else {
         const nextList = cfg.upstreams.vertex.filter((ch) => ch.id !== channelID)
@@ -1225,9 +1329,11 @@ export default function App() {
         })
         const updatedCfg = (await res.json()) as GemMuxConfig
         setCfg(updatedCfg)
-        if (vtxEditor?.originalID === channelID) {
-          setVtxEditor(null)
-          setVtxProbe(null)
+        if (
+          upstreamDraft.draft?.kind === 'vertex' &&
+          upstreamDraft.draft.state.originalID === channelID
+        ) {
+          upstreamDraft.clearDraft()
         }
       }
       notify('success', `Deleted channel ${channelID}`)
@@ -1544,6 +1650,7 @@ export default function App() {
         tab={tab}
         onSelectTab={handleSelectTab}
         yamlDirty={yamlDirty}
+        upstreamDirty={upstreamDraft.isDirty}
         theme={theme}
         onToggleTheme={toggleTheme}
         autoRefresh={autoRefresh}
@@ -1610,35 +1717,23 @@ export default function App() {
             cfg={cfg}
             health={dashboard?.health || []}
             scopes={dashboard?.scopes || []}
-            aisEditor={aisEditor}
-            aisProbe={aisProbe}
-            vtxEditor={vtxEditor}
-            vtxProbe={vtxProbe}
+            draft={upstreamDraft.draft}
+            draftProbe={upstreamDraft.probe}
+            draftError={upstreamDraft.formError}
+            draftDirty={upstreamDraft.isDirty}
             rowProbes={rowProbes}
             savingUpstream={savingUpstream}
-            upstreamFormError={upstreamFormError}
             fetchingCh={fetchingCh}
             fetchedModels={fetchedModels}
             onOpenNewAIStudio={openNewAIStudioEditor}
             onOpenEditAIStudio={openEditAIStudioEditor}
-            onChangeAIStudioEditor={setAisEditor}
-            onTestAIStudioDraft={() => void testAIStudioDraft()}
-            onSaveAIStudio={() => void saveAIStudioEditor()}
-            onCancelAIStudio={() => {
-              setAisEditor(null)
-              setAisProbe(null)
-              setUpstreamFormError('')
-            }}
             onOpenNewVertex={openNewVertexEditor}
             onOpenEditVertex={openEditVertexEditor}
-            onChangeVertexEditor={setVtxEditor}
-            onTestVertexDraft={() => void testVertexDraft()}
-            onSaveVertex={() => void saveVertexEditor()}
-            onCancelVertex={() => {
-              setVtxEditor(null)
-              setVtxProbe(null)
-              setUpstreamFormError('')
-            }}
+            onChangeAIStudioDraft={upstreamDraft.updateAIStudio}
+            onChangeVertexDraft={upstreamDraft.updateVertex}
+            onTestDraft={() => void testActiveDraft()}
+            onSaveDraft={() => void saveActiveDraft()}
+            onRequestCloseDrawer={requestCloseChannelDrawer}
             onTestSavedChannel={(b, id) => void testSavedChannel(b, id)}
             onToggleEnabled={(b, id) => void toggleUpstreamEnabled(b, id)}
             onDeleteChannel={deleteUpstreamChannel}
