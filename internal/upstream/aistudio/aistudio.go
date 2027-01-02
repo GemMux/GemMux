@@ -76,7 +76,7 @@ func (t *Transport) Do(
 	if err != nil {
 		return nil, targetURL, err
 	}
-	copyForwardHeaders(req.Header, headers)
+	proxy.CopyForwardHeaders(req.Header, headers)
 	if req.Header.Get("Content-Type") == "" && len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -94,21 +94,4 @@ func (t *Transport) Do(
 
 	resp, err := client.Do(req)
 	return resp, targetURL, err
-}
-
-func copyForwardHeaders(dst, src http.Header) {
-	if src == nil {
-		return
-	}
-	for k, vals := range src {
-		switch strings.ToLower(k) {
-		case "host", "content-length", "connection", "keep-alive", "proxy-authenticate",
-			"proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
-			"authorization", "x-goog-api-key", "x-api-key", "accept-encoding":
-			continue
-		}
-		for _, v := range vals {
-			dst.Add(k, v)
-		}
-	}
 }

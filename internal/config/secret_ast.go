@@ -6,6 +6,7 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -13,29 +14,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const maxSecretFileBytes = 64 << 10 // 64 KiB cap for file:// secret expansion
+
 var envPlaceholderRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
-// ResolveSecretValue expands ${ENV_VAR} placeholders and file:///path references
-// into runtime plaintext without modifying the raw on-disk YAML template.
-func ResolveSecretValue(val string) string {
-	trimmed := strings.TrimSpace(val)
-	if trimmed == "" {
-		return val
-	}
-	if strings.HasPrefix(trimmed, "file://") {
-		p := strings.TrimPrefix(trimmed, "file://")
-		p = envPlaceholderRe.ReplaceAllStringFunc(p, func(m string) string {
-			sub := envPlaceholderRe.FindStringSubmatch(m)
-			if len(sub) == 2 {
-				if v, ok := os.LookupEnv(sub[1]); ok {
-					return v
-				}
-			}
-			return m
-		})
-		if raw, err := os.ReadFile(p); err == nil {
-			return strings.TrimSpace(string(raw))
-		}
+// ResolveEnvOnly expands ${ENV_VAR} placeholders without reading local file:// paths.
+// Used for non-secret URL fields such as AIStudio.BaseURL.
+func ResolveEnvOnly(val string) string {
+	if strings.TrimSpace(val) == "" {
 		return val
 	}
 	return envPlaceholderRe.ReplaceAllStringFunc(val, func(m string) string {
@@ -47,6 +33,34 @@ func ResolveSecretValue(val string) string {
 		}
 		return m
 	})
+}
+
+// ResolveSecretValue expands ${ENV_VAR} placeholders and bounded file:///path references
+// (capped at 64 KiB, regular files only) into runtime plaintext without modifying the
+// raw on-disk YAML template.
+func ResolveSecretValue(val string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return val
+	}
+	if strings.HasPrefix(trimmed, "file://") {
+		p := ResolveEnvOnly(strings.TrimPrefix(trimmed, "file://"))
+		f, err := os.Open(p)
+		if err != nil {
+			return val
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || info.IsDir() {
+			return val
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
+		if err != nil || len(raw) > maxSecretFileBytes {
+			return val
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	return ResolveEnvOnly(val)
 }
 
 // isSecretRef returns true when s contains ${ENV_VAR} or a file:// secret reference.
@@ -61,7 +75,7 @@ func (c *Config) expandSecrets() {
 	c.Storage.RedisURL = ResolveSecretValue(c.Storage.RedisURL)
 	for i := range c.Upstreams.AIStudio {
 		ch := &c.Upstreams.AIStudio[i]
-		ch.BaseURL = ResolveSecretValue(ch.BaseURL)
+		ch.BaseURL = ResolveEnvOnly(ch.BaseURL)
 		ch.ProxyURL = ResolveSecretValue(ch.ProxyURL)
 		for j := range ch.Keys {
 			ch.Keys[j].APIKey = ResolveSecretValue(ch.Keys[j].APIKey)

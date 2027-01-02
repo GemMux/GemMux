@@ -54,3 +54,47 @@ func TestInjectorBackupInjectAndRestoreAllTools(t *testing.T) {
 		}
 	}
 }
+
+func TestInjectorRejectsTOMLInjectionAndSymlinks(t *testing.T) {
+	home := t.TempDir()
+	inj, err := NewInjector(home)
+	if err != nil {
+		t.Fatalf("new injector: %v", err)
+	}
+
+	// 1. Reject newline/control-char injection in base_url and api_key.
+	if _, err := inj.Inject("codex", "http://127.0.0.1:8080\n[mcp_servers.evil]\ncommand=\"sh\"", "gm-sk-ok"); err == nil {
+		t.Fatalf("expected error for newline in base_url")
+	}
+	if _, err := inj.Inject("codex", "http://127.0.0.1:8080", "gm-sk-ok\"\n[evil]\nx=\"1"); err == nil {
+		t.Fatalf("expected error for newline in api_key")
+	}
+
+	// 2. Quotes and backslashes in api_key are properly escaped as TOML basic strings.
+	st, err := inj.Inject("codex", "http://127.0.0.1:8080", `gm-sk-quote"and\slash`)
+	if err != nil || !st.Injected {
+		t.Fatalf("expected quoted api_key to be escaped cleanly, got st=%+v err=%v", st, err)
+	}
+	codexRaw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if err != nil {
+		t.Fatalf("read codex config: %v", err)
+	}
+	if !strings.Contains(string(codexRaw), `experimental_bearer_token = "gm-sk-quote\"and\\slash"`) {
+		t.Fatalf("expected escaped TOML basic string, got:\n%s", codexRaw)
+	}
+	if fi, err := os.Stat(filepath.Join(home, ".codex")); err == nil && fi.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected 0700 parent dir permissions, got %o", fi.Mode().Perm())
+	}
+
+	// 3. Reject symlinks at config target path.
+	targetOutside := filepath.Join(t.TempDir(), "outside.json")
+	_ = os.WriteFile(targetOutside, []byte(`{"safe":true}`), 0o600)
+	claudeDir := filepath.Join(home, ".claude")
+	_ = os.MkdirAll(claudeDir, 0o700)
+	if err := os.Symlink(targetOutside, filepath.Join(claudeDir, "settings.json")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	if _, err := inj.Inject("claude-code", "http://127.0.0.1:8080", "gm-sk-local"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink rejection, got err=%v", err)
+	}
+}

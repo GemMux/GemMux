@@ -29,6 +29,7 @@ import (
 	"github.com/gemmux/gemmux/internal/ledger"
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/aistudio"
+	"github.com/gemmux/gemmux/internal/upstream/proxy"
 	"github.com/gemmux/gemmux/internal/upstream/vertex"
 	sdkaudio "github.com/gemmux/gemmux-sdk/audio"
 	"github.com/gemmux/gemmux-sdk/resumable"
@@ -67,9 +68,23 @@ func New(
 	}
 }
 
+const (
+	audioMetadataAllowanceBytes int64 = 1 << 20   // 1 MiB allowance for multipart metadata/boundaries
+	maxAudioMultipartParts            = 32        // max total multipart fields per request
+	maxAudioUnknownPartBytes    int64 = 64 << 10  // 64 KiB cap per unknown/ignored part
+	maxAudioUnknownTotalBytes   int64 = 256 << 10 // 256 KiB total cap across all unknown parts
+)
+
 // HandleTranscribe handles POST /v1/audio/transcriptions and /v1/audio/translations.
 func (h *Handler) HandleTranscribe(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, translateToEN bool) {
 	startTime := time.Now()
+
+	maxFileBytes := int64(2 << 30)
+	if cfg != nil && cfg.Files.MaxFileBytes > 0 {
+		maxFileBytes = cfg.Files.MaxFileBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxFileBytes+audioMetadataAllowanceBytes)
+
 	mr, err := r.MultipartReader()
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid multipart/form-data: "+err.Error())
@@ -77,13 +92,15 @@ func (h *Handler) HandleTranscribe(w http.ResponseWriter, r *http.Request, cfg *
 	}
 
 	var (
-		requestedModel string
-		languageISO    string
-		responseFormat = "json"
-		audioMIME      string
-		inlineAudio    []byte
-		stagedFileURI  string
-		stagedGmuxID   string
+		requestedModel        string
+		languageISO           string
+		responseFormat        = "json"
+		audioMIME             string
+		inlineAudio           []byte
+		stagedFileURI         string
+		stagedGmuxID          string
+		partCount             int
+		unknownBytesDiscarded int64
 	)
 
 	// Stream multipart parts without buffering giant recordings in RAM.
@@ -93,24 +110,71 @@ func (h *Handler) HandleTranscribe(w http.ResponseWriter, r *http.Request, cfg *
 			break
 		}
 		if err != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "read multipart field: "+err.Error())
+			status := http.StatusBadRequest
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			writeOpenAIError(w, status, "read multipart field: "+err.Error())
+			return
+		}
+
+		partCount++
+		if partCount > maxAudioMultipartParts {
+			_ = part.Close()
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("too many multipart parts (max %d)", maxAudioMultipartParts))
 			return
 		}
 
 		name := part.FormName()
 		switch name {
 		case "model":
-			b, _ := io.ReadAll(io.LimitReader(part, 256))
+			b, readErr := io.ReadAll(io.LimitReader(part, 256))
+			if readErr != nil {
+				_ = part.Close()
+				status := http.StatusBadRequest
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeOpenAIError(w, status, "read multipart field: "+readErr.Error())
+				return
+			}
 			requestedModel = strings.TrimSpace(string(b))
 		case "language":
-			b, _ := io.ReadAll(io.LimitReader(part, 64))
+			b, readErr := io.ReadAll(io.LimitReader(part, 64))
+			if readErr != nil {
+				_ = part.Close()
+				status := http.StatusBadRequest
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeOpenAIError(w, status, "read multipart field: "+readErr.Error())
+				return
+			}
 			languageISO = strings.TrimSpace(string(b))
 		case "response_format":
-			b, _ := io.ReadAll(io.LimitReader(part, 64))
+			b, readErr := io.ReadAll(io.LimitReader(part, 64))
+			if readErr != nil {
+				_ = part.Close()
+				status := http.StatusBadRequest
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeOpenAIError(w, status, "read multipart field: "+readErr.Error())
+				return
+			}
 			if v := strings.TrimSpace(string(b)); v != "" {
 				responseFormat = v
 			}
 		case "file":
+			if len(inlineAudio) > 0 || stagedFileURI != "" {
+				_ = part.Close()
+				writeOpenAIError(w, http.StatusBadRequest, "duplicate multipart field 'file'")
+				return
+			}
 			filename := part.FileName()
 			declMIME := part.Header.Get("Content-Type")
 			if declMIME == "" || declMIME == "application/octet-stream" {
@@ -125,7 +189,12 @@ func (h *Handler) HandleTranscribe(w http.ResponseWriter, r *http.Request, cfg *
 			n, readErr := io.ReadFull(part, buf)
 			if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
 				_ = part.Close()
-				writeOpenAIError(w, http.StatusBadRequest, "read audio file: "+readErr.Error())
+				status := http.StatusBadRequest
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeOpenAIError(w, status, "read audio file: "+readErr.Error())
 				return
 			}
 			head := buf[:n]
@@ -153,7 +222,8 @@ func (h *Handler) HandleTranscribe(w http.ResponseWriter, r *http.Request, cfg *
 				if sErr != nil {
 					_ = part.Close()
 					status := http.StatusBadRequest
-					if errors.Is(sErr, files.ErrFileTooLarge) {
+					var maxBytesErr *http.MaxBytesError
+					if errors.Is(sErr, files.ErrFileTooLarge) || errors.As(sErr, &maxBytesErr) {
 						status = http.StatusRequestEntityTooLarge
 					} else if errors.Is(sErr, files.ErrStorageQuotaExceeded) {
 						status = http.StatusInsufficientStorage
@@ -163,11 +233,38 @@ func (h *Handler) HandleTranscribe(w http.ResponseWriter, r *http.Request, cfg *
 				}
 				stagedFileURI = staged.URI
 				stagedGmuxID = strings.TrimPrefix(staged.Name, "files/")
+				// Register cleanup immediately so downstream multipart, model-auth, or builder errors never leak staged files.
+				if stagedGmuxID != "" {
+					idToDelete := stagedGmuxID
+					defer h.files.DeleteFile(context.Background(), idToDelete)
+				}
 			}
 		default:
 			// Intentionally discard prompt, temperature, diarization, and any non-standard params
-			// to strictly preserve pure verbatim Whisper downgrade compatibility.
-			_, _ = io.Copy(io.Discard, part)
+			// to strictly preserve pure verbatim Whisper downgrade compatibility, while bounding
+			// discarded bytes to prevent CPU and bandwidth exhaustion.
+			remainingTotal := maxAudioUnknownTotalBytes - unknownBytesDiscarded
+			partLimit := maxAudioUnknownPartBytes
+			if remainingTotal < partLimit {
+				partLimit = remainingTotal
+			}
+			n, copyErr := io.Copy(io.Discard, io.LimitReader(part, partLimit+1))
+			if copyErr != nil {
+				_ = part.Close()
+				status := http.StatusBadRequest
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(copyErr, &maxBytesErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeOpenAIError(w, status, "read multipart field: "+copyErr.Error())
+				return
+			}
+			unknownBytesDiscarded += n
+			if n > maxAudioUnknownPartBytes || unknownBytesDiscarded > maxAudioUnknownTotalBytes {
+				_ = part.Close()
+				writeOpenAIError(w, http.StatusRequestEntityTooLarge, "unknown multipart field exceeds maximum allowed size")
+				return
+			}
 		}
 		_ = part.Close()
 	}
@@ -210,11 +307,6 @@ func (h *Handler) HandleTranscribe(w http.ResponseWriter, r *http.Request, cfg *
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-
-	// Clean up ephemeral staged >14MB audio after transcription completes to prevent storage charges.
-	if stagedGmuxID != "" && h.files != nil {
-		defer h.files.DeleteFile(context.Background(), stagedGmuxID)
 	}
 
 	respBytes, status, err := h.dispatchInteraction(r.Context(), cfg, tok, resolved, reqBody, startTime)
@@ -326,6 +418,7 @@ func (h *Handler) dispatchInteraction(
 		cand, err := h.scheduler.Select(cfg, scheduler.SelectConstraints{
 			UpstreamModel:   resolved.UpstreamModel,
 			AllowedBackends: resolved.Config.Backends,
+			PinChannelID:    strings.TrimSpace(tok.PinnedUpstream),
 			Exclude:         excluded,
 		})
 		if err != nil {
@@ -336,19 +429,19 @@ func (h *Handler) dispatchInteraction(
 		}
 		excluded[cand.UniqueKey()] = true
 
-		// Resolve any >14 MiB gmux_* virtual file URI onto this specific candidate (with singleflight + mimeType backfill!).
+		// Resolve any >14 MiB gmux_* virtual file URI onto this specific candidate (with tenant ownership + singleflight + mimeType backfill!).
 		candBody := reqBody
 		if h.files != nil && vertexnorm.HasVirtualFileURI(candBody) {
 			rewritten, _, rErr := vertexnorm.RewriteVirtualFileURIs(candBody, func(gmuxID string) (vertexnorm.FileResolution, error) {
-				return h.files.ResolveForCandidate(ctx, gmuxID, cand)
+				return h.files.ResolveForTokenCandidateWithModel(ctx, tok.ID, gmuxID, cand, resolved.UpstreamModel)
 			})
 			if rErr != nil {
 				if errors.Is(rErr, files.ErrProjectStorageFull) {
 					lastStatus = http.StatusTooManyRequests
-					lastErr = rErr
+					lastErr = errors.New(proxy.SanitizeError(rErr))
 					continue
 				}
-				return nil, http.StatusBadGateway, rErr
+				return nil, http.StatusBadGateway, errors.New(proxy.SanitizeError(rErr))
 			}
 			candBody = rewritten
 		}
@@ -382,9 +475,10 @@ func (h *Handler) dispatchInteraction(
 		}
 		if err != nil {
 			lease.Release()
-			h.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(err.Error()))
+			safeErr := proxy.SanitizeError(err)
+			h.scheduler.ReportFailure(cand, http.StatusBadGateway, nil, []byte(safeErr))
 			lastStatus = http.StatusBadGateway
-			lastErr = err
+			lastErr = errors.New(safeErr)
 			continue
 		}
 

@@ -99,7 +99,7 @@ func TestResumableDedupMagicCheckAndSingleflightUpload(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			got, err := mgr.ResolveForCandidate(context.Background(), gmuxID, cand)
+			got, err := mgr.ResolveForTokenCandidateWithModel(context.Background(), "tok-1", gmuxID, cand, "")
 			if err != nil {
 				t.Errorf("resolve failed: %v", err)
 				return

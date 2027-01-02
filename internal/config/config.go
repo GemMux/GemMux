@@ -80,16 +80,23 @@ type FilesConfig struct {
 	MaxPDFBytes        int64  `yaml:"max_pdf_bytes,omitempty" json:"max_pdf_bytes,omitempty"`               // default: 50 MiB
 	GCSMaxActiveBytes  int64  `yaml:"gcs_max_active_bytes,omitempty" json:"gcs_max_active_bytes,omitempty"` // default: 50 GiB
 	RetentionHours     int    `yaml:"retention_hours,omitempty" json:"retention_hours,omitempty"`           // default: 48
-	UploadIdleMin      int    `yaml:"upload_idle_min,omitempty" json:"upload_idle_min,omitempty"`           // default: 30
-	GCSPrefix          string `yaml:"gcs_prefix,omitempty" json:"gcs_prefix,omitempty"`                     // default: gemmux-tmp/
+	UploadIdleMin             int    `yaml:"upload_idle_min,omitempty" json:"upload_idle_min,omitempty"`                           // default: 30
+	GCSPrefix                 string `yaml:"gcs_prefix,omitempty" json:"gcs_prefix,omitempty"`                                     // default: gemmux-tmp/
+	MaxResumableSessions      int    `yaml:"max_resumable_sessions,omitempty" json:"max_resumable_sessions,omitempty"`             // default: 64
+	MaxTokenResumableSessions int    `yaml:"max_token_resumable_sessions,omitempty" json:"max_token_resumable_sessions,omitempty"` // default: 8
 }
 
 // LiveConfig controls bidirectional Live Interactions / Bidi WS & WebRTC governance.
 type LiveConfig struct {
-	MaxSessionMinutes  int  `yaml:"max_session_minutes,omitempty" json:"max_session_minutes,omitempty"`   // default: 30
-	SilenceTimeoutSec  int  `yaml:"silence_timeout_sec,omitempty" json:"silence_timeout_sec,omitempty"`   // default: 90
-	BillingPulseSec    int  `yaml:"billing_pulse_sec,omitempty" json:"billing_pulse_sec,omitempty"`       // default: 15
-	AllowWebRTCDirect  *bool `yaml:"allow_webrtc_direct,omitempty" json:"allow_webrtc_direct,omitempty"`  // default: true on non-proxied channels
+	MaxSessionMinutes       int      `yaml:"max_session_minutes,omitempty" json:"max_session_minutes,omitempty"`               // default: 30
+	SilenceTimeoutSec       int      `yaml:"silence_timeout_sec,omitempty" json:"silence_timeout_sec,omitempty"`               // default: 90
+	BillingPulseSec         int      `yaml:"billing_pulse_sec,omitempty" json:"billing_pulse_sec,omitempty"`                   // default: 15
+	AllowWebRTCDirect       *bool    `yaml:"allow_webrtc_direct,omitempty" json:"allow_webrtc_direct,omitempty"`               // default: true on non-proxied channels
+	AllowedOrigins          []string `yaml:"allowed_origins,omitempty" json:"allowed_origins,omitempty"`                       // optional WebSocket Origin allowlist
+	MaxActiveSessions       int      `yaml:"max_active_sessions,omitempty" json:"max_active_sessions,omitempty"`               // default: 64
+	MaxTokenSessions        int      `yaml:"max_token_sessions,omitempty" json:"max_token_sessions,omitempty"`                 // default: 8
+	MaxDownstreamFrameBytes int64    `yaml:"max_downstream_frame_bytes,omitempty" json:"max_downstream_frame_bytes,omitempty"` // default: 16 MiB
+	MaxUpstreamFrameBytes   int64    `yaml:"max_upstream_frame_bytes,omitempty" json:"max_upstream_frame_bytes,omitempty"`     // default: 32 MiB
 }
 
 // ServerConfig holds gateway listener, admin auth, and storage settings.
@@ -101,6 +108,8 @@ type ServerConfig struct {
 	PriceSyncIntervalHours int    `yaml:"price_sync_interval_hours,omitempty" json:"price_sync_interval_hours,omitempty"`
 	RequestMaxBytes        int64  `yaml:"request_max_bytes,omitempty" json:"request_max_bytes,omitempty"`
 	DecisionsMaxBytes      int64  `yaml:"decisions_max_bytes,omitempty" json:"decisions_max_bytes,omitempty"` // default: 110 MiB for /v1beta/decisions
+	PublicBaseURL          string `yaml:"public_base_url,omitempty" json:"public_base_url,omitempty"`
+	TrustProxyHeaders      bool   `yaml:"trust_proxy_headers,omitempty" json:"trust_proxy_headers,omitempty"`
 }
 
 // UpstreamsConfig groups official Google AI Studio and Vertex AI channels.
@@ -249,12 +258,16 @@ func (o OverrideRules) IsEmpty() bool {
 	return len(o.ForceSet) == 0 && len(o.DefaultSet) == 0 && len(o.StripPaths) == 0
 }
 
+// DefaultAdminSecret is the starter admin secret written by DefaultConfig.
+// Operators are prompted to replace it on first console login.
+const DefaultAdminSecret = "gemmux-change-me"
+
 // DefaultConfig returns a minimal ready-to-run starter configuration.
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
 			Listen:          ":8080",
-			AdminSecret:     "gemmux-change-me",
+			AdminSecret:     DefaultAdminSecret,
 			SQLitePath:      "./data/gemmux.db",
 			RequestMaxBytes: 100 << 20, // 100 MiB
 		},
@@ -346,6 +359,12 @@ func (c *Config) ApplyDefaults() {
 	if !strings.HasSuffix(c.Files.GCSPrefix, "/") {
 		c.Files.GCSPrefix += "/"
 	}
+	if c.Files.MaxResumableSessions <= 0 {
+		c.Files.MaxResumableSessions = 64
+	}
+	if c.Files.MaxTokenResumableSessions <= 0 {
+		c.Files.MaxTokenResumableSessions = 8
+	}
 	if c.Live.MaxSessionMinutes <= 0 {
 		c.Live.MaxSessionMinutes = 30
 	}
@@ -354,6 +373,18 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Live.BillingPulseSec <= 0 {
 		c.Live.BillingPulseSec = 15
+	}
+	if c.Live.MaxActiveSessions <= 0 {
+		c.Live.MaxActiveSessions = 64
+	}
+	if c.Live.MaxTokenSessions <= 0 {
+		c.Live.MaxTokenSessions = 8
+	}
+	if c.Live.MaxDownstreamFrameBytes <= 0 {
+		c.Live.MaxDownstreamFrameBytes = 16 << 20 // 16 MiB
+	}
+	if c.Live.MaxUpstreamFrameBytes <= 0 {
+		c.Live.MaxUpstreamFrameBytes = 32 << 20 // 32 MiB
 	}
 	if strings.TrimSpace(c.Plugins.Dir) == "" {
 		c.Plugins.Dir = "./plugins"
@@ -448,6 +479,9 @@ func IsPlaceholderSecret(v string) bool {
 
 // Validate checks structural invariants before activating or saving a Config.
 func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Server.AdminSecret) == "" {
+		return fmt.Errorf("server.admin_secret cannot be empty")
+	}
 	switch c.Storage.Driver {
 	case "", "sqlite":
 	case "postgres":
@@ -509,8 +543,17 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	seenTokenIDs := make(map[string]bool)
 	seenTokens := make(map[string]bool)
-	for _, tok := range c.Tokens {
+	for i, tok := range c.Tokens {
+		tokID := strings.TrimSpace(tok.ID)
+		if tokID == "" {
+			return fmt.Errorf("client token at index %d has empty id", i)
+		}
+		if seenTokenIDs[tokID] {
+			return fmt.Errorf("duplicate client token id %q", tokID)
+		}
+		seenTokenIDs[tokID] = true
 		if strings.TrimSpace(tok.Key) == "" {
 			return fmt.Errorf("client token %q has empty key", tok.ID)
 		}

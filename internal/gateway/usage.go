@@ -38,7 +38,7 @@ func extractUsageMetrics(raw []byte, upstreamModel, serviceTier string, isFreeTi
 				m.VideoOutputTokens += det.Get("tokenCount").Int()
 			}
 		}
-		if st := um.Get("trafficType").String(); st != "" && m.ServiceTier == "" {
+		if st := strings.TrimSpace(um.Get("trafficType").String()); st != "" {
 			m.ServiceTier = st
 		}
 		if gq := root.Get("candidates.0.groundingMetadata.webSearchQueries"); gq.IsArray() {
@@ -112,7 +112,7 @@ func mergeUsage(dst *catalog.UsageMetrics, src catalog.UsageMetrics) {
 	if src.GroundingQueries > dst.GroundingQueries {
 		dst.GroundingQueries = src.GroundingQueries
 	}
-	if src.ServiceTier != "" {
-		dst.ServiceTier = src.ServiceTier
+	if st := strings.TrimSpace(src.ServiceTier); st != "" {
+		dst.ServiceTier = st
 	}
 }

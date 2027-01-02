@@ -28,6 +28,7 @@ type Record struct {
 	ResourceID    string    `json:"resource_id"`
 	ResourceKind  string    `json:"resource_kind"`  // interaction | cached_content | batch | voice | agent | environment | file_search_store
 	UpstreamID    string    `json:"upstream_id"`    // Usually same as ResourceID; differs for synthetic resp_local_*
+	TokenID       string    `json:"token_id,omitempty"`
 	BackendFamily string    `json:"backend_family"` // aistudio | vertex
 	ChannelID     string    `json:"channel_id"`
 	ProjectID     string    `json:"project_id"`
@@ -122,6 +123,7 @@ func (s *Store) migrate() error {
 	resource_id TEXT PRIMARY KEY,
 	resource_kind TEXT NOT NULL,
 	upstream_id TEXT NOT NULL,
+	token_id TEXT NOT NULL DEFAULT '',
 	backend_family TEXT NOT NULL,
 	channel_id TEXT NOT NULL,
 	project_id TEXT NOT NULL,
@@ -137,6 +139,8 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	// Idempotent schema upgrade for pre-v0.4.1 databases lacking token_id.
+	_, _ = s.db.Exec(`ALTER TABLE resource_affinity ADD COLUMN token_id TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -145,7 +149,7 @@ func (s *Store) preload() error {
 	_, _ = s.db.Exec(s.q(`DELETE FROM resource_affinity WHERE expires_at < ?`), now)
 
 	rows, err := s.db.Query(
-		s.q(`SELECT resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at
+		s.q(`SELECT resource_id, resource_kind, upstream_id, token_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at
 		 FROM resource_affinity WHERE expires_at >= ? ORDER BY expires_at DESC LIMIT ?`),
 		now, s.maxSize,
 	)
@@ -159,7 +163,7 @@ func (s *Store) preload() error {
 		var bg int
 		var exp int64
 		if err := rows.Scan(
-			&r.ResourceID, &r.ResourceKind, &r.UpstreamID, &r.BackendFamily,
+			&r.ResourceID, &r.ResourceKind, &r.UpstreamID, &r.TokenID, &r.BackendFamily,
 			&r.ChannelID, &r.ProjectID, &r.KeyID, &r.Location, &bg, &exp,
 		); err != nil {
 			return err
@@ -337,10 +341,11 @@ func (s *Store) persistOne(r Record) error {
 		bg = 1
 	}
 	_, err := s.db.Exec(
-		s.q(`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		s.q(`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, token_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(resource_id) DO UPDATE SET
 		   upstream_id=excluded.upstream_id,
+		   token_id=excluded.token_id,
 		   backend_family=excluded.backend_family,
 		   channel_id=excluded.channel_id,
 		   project_id=excluded.project_id,
@@ -348,7 +353,7 @@ func (s *Store) persistOne(r Record) error {
 		   location=excluded.location,
 		   is_background=excluded.is_background,
 		   expires_at=excluded.expires_at`),
-		r.ResourceID, r.ResourceKind, r.UpstreamID, r.BackendFamily,
+		r.ResourceID, r.ResourceKind, r.UpstreamID, r.TokenID, r.BackendFamily,
 		r.ChannelID, r.ProjectID, r.KeyID, r.Location, bg, r.ExpiresAt.Unix(),
 	)
 	return err
@@ -360,10 +365,11 @@ func (s *Store) persistBatch(batch []Record) {
 		return
 	}
 	stmt, err := tx.Prepare(
-		s.q(`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		s.q(`INSERT INTO resource_affinity (resource_id, resource_kind, upstream_id, token_id, backend_family, channel_id, project_id, key_id, location, is_background, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(resource_id) DO UPDATE SET
 		   upstream_id=excluded.upstream_id,
+		   token_id=excluded.token_id,
 		   backend_family=excluded.backend_family,
 		   channel_id=excluded.channel_id,
 		   project_id=excluded.project_id,
@@ -383,7 +389,7 @@ func (s *Store) persistBatch(batch []Record) {
 			bg = 1
 		}
 		_, _ = stmt.Exec(
-			r.ResourceID, r.ResourceKind, r.UpstreamID, r.BackendFamily,
+			r.ResourceID, r.ResourceKind, r.UpstreamID, r.TokenID, r.BackendFamily,
 			r.ChannelID, r.ProjectID, r.KeyID, r.Location, bg, r.ExpiresAt.Unix(),
 		)
 	}

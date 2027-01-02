@@ -142,6 +142,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := g.cfgMgr.Get()
 	clientProto := detectClientProtocol(r.URL.Path)
 
+	// Reject path-traversal segments or encoded dot-segments before routing or forwarding upstream.
+	if hasUnsafePath(r.URL.Path, r.URL.RawPath) {
+		writeNormalizedError(w, clientProto, http.StatusBadRequest, "invalid request path")
+		return
+	}
+
 	// 0. WebRTC signaling authenticated via ephemeral interaction auth_tokens/<hex>.
 	if g.live != nil && strings.HasSuffix(r.URL.Path, ":webrtc") {
 		if kind, id, ok := affinity.ParseStatefulResourcePath(r.URL.Path); ok && kind == "interaction" {
@@ -479,6 +485,11 @@ func (g *Gateway) handleNativeInteractionsCreate(w http.ResponseWriter, r *http.
 
 func (g *Gateway) handleNativeBodyModelRoute(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, rawBody []byte, proto vertexnorm.Protocol, resourceKind string) {
 	modelID, _ := vertexnorm.ExtractTopLevelStringField(rawBody, "model")
+	requireModel := resourceKind == "" || resourceKind == "cached_content" || resourceKind == "batch"
+	if modelID == "" && requireModel {
+		writeNormalizedError(w, proto, http.StatusBadRequest, "missing required model field")
+		return
+	}
 	var resolved *catalog.ResolvedModel
 	if modelID != "" {
 		var err error
@@ -507,7 +518,7 @@ func (g *Gateway) handleNativeBodyModelRoute(w http.ResponseWriter, r *http.Requ
 
 func (g *Gateway) handleStatefulResourceSubroute(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, resKind, resID string) {
 	rec, ok := g.affinity.Get(resID)
-	if !ok {
+	if !ok || tok == nil || tok.ID == "" || rec.TokenID == "" || rec.TokenID != tok.ID {
 		writeNormalizedError(w, detectClientProtocol(r.URL.Path), http.StatusNotFound,
 			fmt.Sprintf("stateful %s %q not found in GemMux affinity store", resKind, resID))
 		return
@@ -602,14 +613,14 @@ func (g *Gateway) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Req
 
 func (g *Gateway) handleOpenAICloudPassThrough(w http.ResponseWriter, r *http.Request, cfg *config.Config, tok *config.ClientToken, rawBody []byte) {
 	modelID, _ := vertexnorm.ExtractTopLevelStringField(rawBody, "model")
-	var resolved *catalog.ResolvedModel
-	if modelID != "" {
-		var err error
-		resolved, err = g.catalog.ResolveModel(cfg, tok, modelID)
-		if err != nil {
-			writeModelResolveError(w, vertexnorm.ProtocolOpenAI, err)
-			return
-		}
+	if modelID == "" {
+		writeNormalizedError(w, vertexnorm.ProtocolOpenAI, http.StatusBadRequest, "missing required model field")
+		return
+	}
+	resolved, err := g.catalog.ResolveModel(cfg, tok, modelID)
+	if err != nil {
+		writeModelResolveError(w, vertexnorm.ProtocolOpenAI, err)
+		return
 	}
 	sub := strings.TrimPrefix(r.URL.Path, "/v1")
 	g.dispatch(w, r, dispatchPlan{
@@ -750,7 +761,21 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 	if pinProject == "" && len(p.rawBody) > 0 {
 		for _, field := range []string{"previous_interaction_id", "previous_response_id", "cachedContent"} {
 			if refID, ok := vertexnorm.ExtractTopLevelStringField(p.rawBody, field); ok && refID != "" {
-				if rec, found := g.affinity.Get(refID); found {
+				lookupID := refID
+				if field == "cachedContent" {
+					if idx := strings.LastIndexByte(lookupID, '/'); idx >= 0 {
+						lookupID = lookupID[idx+1:]
+					}
+				}
+				if lookupID == "" {
+					continue
+				}
+				if rec, found := g.affinity.Get(lookupID); found {
+					if p.tok == nil || p.tok.ID == "" || rec.TokenID == "" || rec.TokenID != p.tok.ID {
+						writeNormalizedError(w, p.clientProto, http.StatusNotFound,
+							fmt.Sprintf("referenced %s %q not found", field, refID))
+						return
+					}
 					pinProject = rec.ProjectID
 					pinFamily = rec.BackendFamily
 					pinChannel = rec.ChannelID
@@ -802,12 +827,11 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 		}
 	}
 
-	serviceTier, _ := vertexnorm.ExtractTopLevelStringField(sendBody, "service_tier")
+	serviceTier := ""
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Vertex-AI-LLM-Shared-Request-Type")), "priority") {
 		serviceTier = "priority"
-	}
-	if serviceTier == "" {
-		serviceTier = "standard"
+	} else if isBatchRoute(p) {
+		serviceTier = "batch"
 	}
 
 	// Honor token-level pinned_upstream when no stateful affinity pin overrides it.
@@ -859,24 +883,28 @@ func (g *Gateway) dispatch(w http.ResponseWriter, r *http.Request, p dispatchPla
 			chBudget = cand.VertexChannel.Budget
 		}
 		if override.HasAny(p.cfg.Overrides, chOverrides, p.tok.Overrides) {
-			if patched, _, err := override.Apply(candBody, p.cfg.Overrides, chOverrides, p.tok.Overrides); err == nil {
-				candBody = patched
+			patched, _, err := override.Apply(candBody, p.cfg.Overrides, chOverrides, p.tok.Overrides)
+			if err != nil {
+				writeNormalizedError(w, p.clientProto, http.StatusBadRequest, "request parameter override failed: "+err.Error())
+				return
 			}
+			candBody = patched
 		}
 
-		// Lazily push any staged files/gmux_* virtual URIs to this candidate (with singleflight + multi-region GCS + Vertex mimeType backfill!).
+		// Lazily push any staged files/gmux_* virtual URIs to this candidate (with tenant ownership + singleflight + multi-region GCS + Vertex mimeType backfill!).
 		if g.files != nil && vertexnorm.HasVirtualFileURI(candBody) {
 			rewritten, _, rErr := vertexnorm.RewriteVirtualFileURIs(candBody, func(gmuxID string) (vertexnorm.FileResolution, error) {
-				return g.files.ResolveForCandidateWithModel(r.Context(), gmuxID, cand, upstreamModel)
+				return g.files.ResolveForTokenCandidateWithModel(r.Context(), p.tok.ID, gmuxID, cand, upstreamModel)
 			})
 			if rErr != nil {
+				safeErr := proxy.SanitizeError(rErr)
 				if errors.Is(rErr, files.ErrProjectStorageFull) {
 					lastStatus = http.StatusTooManyRequests
-					lastBody = []byte(rErr.Error())
-					lastErr = rErr
+					lastBody = []byte(safeErr)
+					lastErr = errors.New(safeErr)
 					continue
 				}
-				writeNormalizedError(w, p.clientProto, http.StatusBadGateway, "files bridge error: "+rErr.Error())
+				writeNormalizedError(w, p.clientProto, http.StatusBadGateway, "files bridge error: "+safeErr)
 				return
 			}
 			candBody = rewritten
@@ -1031,12 +1059,15 @@ func (g *Gateway) handleSuccessResponse(
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
 	if err != nil {
 		lease.Release()
-		writeNormalizedError(w, p.clientProto, http.StatusBadGateway, "read upstream response: "+err.Error())
+		writeNormalizedError(w, p.clientProto, http.StatusBadGateway, "read upstream response: "+proxy.SanitizeError(err))
 		return
 	}
 
 	// Extract usage & stateful resource ID from raw upstream JSON before translating.
 	usage := extractUsageMetrics(respBytes, upstreamModel, serviceTier, cand.IsFreeTier)
+	if usage.ServiceTier == "" {
+		usage.ServiceTier = "standard"
+	}
 	costMicro := g.catalog.CalculateCostMicroUSD(p.cfg, usage)
 
 	// Record stateful resource affinity if this created a new interaction/voice/agent/batch/cache/env.
@@ -1051,6 +1082,7 @@ func (g *Gateway) handleSuccessResponse(
 			ResourceID:    createdID,
 			ResourceKind:  p.recordResourceKind,
 			UpstreamID:    createdID,
+			TokenID:       p.tok.ID,
 			BackendFamily: cand.BackendFamily,
 			ChannelID:     cand.ChannelID,
 			ProjectID:     cand.ProjectID,
@@ -1199,7 +1231,7 @@ func (g *Gateway) streamSSEResponse(
 		if bytes.HasPrefix(line, []byte("data:")) {
 			data := bytes.TrimSpace(line[5:])
 			if len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) {
-				u := extractUsageMetrics(data, upstreamModel, serviceTier, cand.IsFreeTier)
+				u := extractUsageMetrics(data, upstreamModel, "", cand.IsFreeTier)
 				mergeUsage(&aggUsage, u)
 
 				if p.recordResourceKind == "interaction" && recordedInteractionID == "" {
@@ -1213,6 +1245,7 @@ func (g *Gateway) streamSSEResponse(
 							ResourceID:    id,
 							ResourceKind:  "interaction",
 							UpstreamID:    id,
+							TokenID:       p.tok.ID,
 							BackendFamily: cand.BackendFamily,
 							ChannelID:     cand.ChannelID,
 							ProjectID:     cand.ProjectID,
@@ -1281,6 +1314,9 @@ func (g *Gateway) streamSSEResponse(
 		}
 	}
 
+	if aggUsage.ServiceTier == "" {
+		aggUsage.ServiceTier = "standard"
+	}
 	costMicro := g.catalog.CalculateCostMicroUSD(p.cfg, aggUsage)
 	if !p.skipDeposit {
 		entry := ledger.UsageLogEntry{
@@ -1320,6 +1356,28 @@ func (g *Gateway) streamSSEResponse(
 	}
 }
 
+func hasUnsafePath(cleanPath, rawPath string) bool {
+	check := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		if strings.Contains(s, "\\") || strings.Contains(s, "\x00") {
+			return true
+		}
+		lower := strings.ToLower(s)
+		if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+			return true
+		}
+		for _, seg := range strings.Split(s, "/") {
+			if seg == ".." || seg == "." {
+				return true
+			}
+		}
+		return false
+	}
+	return check(cleanPath) || check(rawPath)
+}
+
 func splitModelActionPath(path string) (model, action, prefix string) {
 	if strings.HasPrefix(path, "/v1beta/models/") {
 		prefix = "/v1beta"
@@ -1334,6 +1392,14 @@ func splitModelActionPath(path string) (model, action, prefix string) {
 		return path[:idx], path[idx+1:], prefix
 	}
 	return strings.Trim(path, "/"), "", prefix
+}
+
+func isBatchRoute(p dispatchPlan) bool {
+	if p.recordResourceKind == "batch" || p.statefulKind == "batch" {
+		return true
+	}
+	_, action, _ := splitModelActionPath(p.upstreamPath)
+	return strings.EqualFold(action, "batchGenerateContent") || strings.EqualFold(action, "asyncBatchEmbedContent")
 }
 
 func isStatefulCollectionCreate(path string) bool {

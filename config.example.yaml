@@ -1,7 +1,8 @@
 # GemMux declarative configuration (hot-reloaded via fsnotify)
 server:
   listen: ":8080"
-  # Supports ${ENV_VAR} and file:///path/to/secret expansion (preserved on WebUI save)
+  # Required (empty admin_secret fails closed); default "gemmux-change-me" forces first-login console rotation (>= 8 chars).
+  # Supports ${ENV_VAR} and file:///path/to/secret expansion (regular files only, 64 KiB cap; preserved on WebUI save).
   admin_secret: "gemmux-change-me"
   sqlite_path: "./data/gemmux.db"
   price_sync_url: ""                # Optional JSON PricingSpec URL for periodic sync
@@ -48,7 +49,7 @@ plugins:
   registry_url: "https://raw.githubusercontent.com/GemMux/gemmux-plugins/main/index.json"
   timeout_ms: 500
   max_memory_pages: 256             # 16 MiB linear memory sandbox cap
-  entries: []                       # Auto-discovers *.wasm + optional <name>.json sidecar
+  entries: []                       # Auto-discovers *.wasm + optional <name>.json sidecar (sidecars cannot self-grant allow_http/allowed_hosts without explicit plugins.entries approval)
 
 upstreams:
   aistudio:
@@ -57,7 +58,7 @@ upstreams:
       enabled: true
       priority: 0 # P0: consume Free Tier first, auto-failover to P1/P2 on 429
       weight: 1
-      # Supports custom reverse proxy base_url in restricted networks
+      # Supports custom reverse proxy base_url in restricted networks (expands ${ENV_VAR} only; file:// is rejected)
       base_url: "https://generativelanguage.googleapis.com"
       # Optional SOCKS5 or HTTP(S) proxy
       proxy_url: ""

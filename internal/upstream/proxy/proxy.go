@@ -50,6 +50,11 @@ func (p *Pool) ClientFor(proxyURL string) (*http.Client, error) {
 	}
 	client := &http.Client{
 		Transport: tr,
+		// Never automatically follow upstream redirects; prevents leaking
+		// Authorization / x-goog-api-key credentials to unintended redirect hosts.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	p.mu.Lock()
@@ -173,4 +178,125 @@ func sanitizeParsedURL(u *url.URL) string {
 	cloned.RawQuery = ""
 	cloned.ForceQuery = false
 	return cloned.String()
+}
+
+// IsBlockedSSRFIP reports whether ip belongs to a loopback, private, link-local,
+// CGNAT, multicast, or unspecified address space that must not be reached by
+// untrusted outbound callers (such as WASM plugins or registry fetches).
+func IsBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+		// 100.64.0.0/10 (Carrier-Grade NAT / Tailscale / internal cloud VPCs)
+		if ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
+			return true
+		}
+		// 0.0.0.0/8 ("this host")
+		if ip[0] == 0 {
+			return true
+		}
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+// DialSafePublicContext resolves hostnames up front and dials only verified
+// public IP addresses, blocking DNS rebinding and direct SSRF to loopback,
+// RFC1918 private, or cloud metadata (169.254.169.254) addresses.
+func DialSafePublicContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if base == nil {
+		base = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid target address: %w", err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if IsBlockedSSRFIP(ip) {
+				return nil, fmt.Errorf("outbound connection to non-public IP %s blocked", ip.String())
+			}
+			return base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+		}
+		var firstErr error
+		for _, a := range addrs {
+			if IsBlockedSSRFIP(a.IP) {
+				return nil, fmt.Errorf("outbound connection to %q resolved to blocked non-public IP", host)
+			}
+		}
+		for _, a := range addrs {
+			conn, dErr := base.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			if firstErr == nil {
+				firstErr = dErr
+			}
+		}
+		return nil, firstErr
+	}
+}
+
+// CopyForwardHeaders copies safe request headers from src to dst while
+// stripping hop-by-hop headers (including RFC 9110 §7.6.1 Connection-nominated
+// headers), client credentials, billing-override headers, and proxy-chain
+// forwarding headers. It never mutates src.
+func CopyForwardHeaders(dst, src http.Header) {
+	if dst == nil || len(src) == 0 {
+		return
+	}
+
+	var connSkip map[string]struct{}
+	for k, vals := range src {
+		if !strings.EqualFold(k, "connection") {
+			continue
+		}
+		for _, v := range vals {
+			for _, tok := range strings.Split(v, ",") {
+				tok = strings.ToLower(strings.TrimSpace(tok))
+				if tok == "" {
+					continue
+				}
+				if connSkip == nil {
+					connSkip = make(map[string]struct{})
+				}
+				connSkip[tok] = struct{}{}
+			}
+		}
+	}
+
+	for k, vals := range src {
+		lower := strings.ToLower(k)
+		if strings.HasPrefix(lower, "x-forwarded-") {
+			continue
+		}
+		switch lower {
+		case "host", "content-length", "accept-encoding",
+			"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+			"te", "trailers", "transfer-encoding", "upgrade",
+			"authorization", "x-goog-api-key", "x-api-key", "cookie", "x-admin-secret",
+			"x-goog-user-project",
+			"forwarded", "x-real-ip":
+			continue
+		}
+		if _, skip := connSkip[lower]; skip {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
 }

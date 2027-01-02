@@ -61,7 +61,7 @@ func main() {
 	app := &DesktopApp{}
 
 	err := wails.Run(&options.App{
-		Title:             "GemMux — Google AI Studio & Vertex AI Gateway",
+		Title:             "GemMux — Google AI Studio & Google Cloud Gemini Platform (Vertex AI) Gateway",
 		Width:             1220,
 		Height:            820,
 		MinWidth:          960,
@@ -77,7 +77,7 @@ func main() {
 			TitleBar: mac.TitleBarDefault(),
 			About: &mac.AboutInfo{
 				Title:   "GemMux",
-				Message: "Unified multi-protocol, bill-shock-proof gateway for Google AI Studio & Vertex AI.",
+				Message: "Unified multi-protocol, bill-shock-proof gateway for Google AI Studio & Google Cloud Gemini Platform (Vertex AI).",
 			},
 		},
 	})

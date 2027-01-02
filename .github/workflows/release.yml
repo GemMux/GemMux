@@ -15,7 +15,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
@@ -229,7 +229,7 @@ jobs:
       - name: Install Wails CLI & build desktop bundle
         working-directory: desktop
         run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.5
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.7
           wails build -s -skipbindings -tags ${{ matrix.tags }} -platform ${{ matrix.platform }}
       - name: Package desktop artifact
         shell: bash
@@ -311,6 +311,8 @@ jobs:
 
   release:
     name: Create Git Tag & Publish GitHub Release
+    permissions:
+      contents: write
     needs:
       - prepare
       - binaries

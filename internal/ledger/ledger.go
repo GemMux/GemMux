@@ -435,6 +435,7 @@ func (l *Ledger) migrate() error {
 	created_at %s NOT NULL,
 	expires_at %s NOT NULL
 )`, intCol, intCol, intCol),
+		`CREATE INDEX IF NOT EXISTS idx_active_bg_deposits_exp ON active_background_deposits(expires_at)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := l.db.Exec(stmt); err != nil {
@@ -1051,6 +1052,16 @@ func (l *Ledger) settleInternal(
 		localDep = 0
 		localSlot = false
 	}
+	type bucketUpdate struct {
+		scopeKey string
+		dayKey   string
+		monthKey string
+		daily    int64
+		monthly  int64
+		total    int64
+	}
+	var buckets []bucketUpdate
+
 	if tokenID != "" {
 		sc := l.getOrCreateScope(scopeKey("token", tokenID), now)
 		d, m, tot, dk, mk := sc.releaseAndSettle(now, localDep, entry.CostMicroUSD, isBG, localSlot)
@@ -1061,7 +1072,7 @@ func (l *Ledger) settleInternal(
 			}
 			cancel()
 		}
-		l.persistBuckets(scopeKey("token", tokenID), dk, mk, d, m, tot)
+		buckets = append(buckets, bucketUpdate{scopeKey: scopeKey("token", tokenID), dayKey: dk, monthKey: mk, daily: d, monthly: m, total: tot})
 		l.checkWebhooks(sc, "token", tokenID, d, m, tot, tokenBudget)
 	}
 	if channelID != "" {
@@ -1074,11 +1085,25 @@ func (l *Ledger) settleInternal(
 			}
 			cancel()
 		}
-		l.persistBuckets(scopeKey("channel", channelID), dk, mk, d, m, tot)
+		buckets = append(buckets, bucketUpdate{scopeKey: scopeKey("channel", channelID), dayKey: dk, monthKey: mk, daily: d, monthly: m, total: tot})
 		l.checkWebhooks(sc, "channel", channelID, d, m, tot, channelBudget)
 	}
 
-	_, _ = l.db.Exec(
+	// Batch spend_buckets upserts and usage_logs insert into ONE atomic SQL transaction
+	// to cut single-connection SQLite fsyncs by 3x on the settlement path.
+	tx, err := l.db.Begin()
+	if err != nil {
+		return
+	}
+	bucketQ := l.q(`INSERT INTO spend_buckets (scope_key, period_type, period_key, spent_micro_usd)
+	           VALUES (?, ?, ?, ?)
+	           ON CONFLICT(scope_key, period_type, period_key) DO UPDATE SET spent_micro_usd = excluded.spent_micro_usd`)
+	for _, b := range buckets {
+		_, _ = tx.Exec(bucketQ, b.scopeKey, "daily", b.dayKey, b.daily)
+		_, _ = tx.Exec(bucketQ, b.scopeKey, "monthly", b.monthKey, b.monthly)
+		_, _ = tx.Exec(bucketQ, b.scopeKey, "total", "all", b.total)
+	}
+	_, _ = tx.Exec(
 		l.q(`INSERT INTO usage_logs (
 			request_id, token_id, channel_id, backend_family, model, service_tier,
 			prompt_tokens, cached_tokens, cache_write_tokens, output_tokens, thinking_tokens,
@@ -1090,6 +1115,7 @@ func (l *Ledger) settleInternal(
 		entry.GroundingQueries, entry.LiveAudioSeconds, entry.LiveVideoSeconds, entry.CostMicroUSD,
 		entry.StatusCode, entry.LatencyMS, entry.CreatedAt.Unix(),
 	)
+	_ = tx.Commit()
 }
 
 func (l *Ledger) persistBuckets(sKey, dayKey, monthKey string, daily, monthly, total int64) {

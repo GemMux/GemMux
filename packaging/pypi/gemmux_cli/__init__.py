@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,11 +15,14 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = os.environ.get("GEMMUX_VERSION", "0.4.0")
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+VERSION = os.environ.get("GEMMUX_VERSION", "0.4.1").strip()
 REPO = "GemMux/GemMux"
 
 
 def _platform_spec() -> tuple[str, str, str, str]:
+    if not SEMVER_RE.match(VERSION):
+        raise RuntimeError(f"Invalid GEMMUX_VERSION: {VERSION!r}")
     sys_name = platform.system().lower()
     machine = platform.machine().lower()
     goos = {"darwin": "darwin", "linux": "linux", "windows": "windows"}.get(sys_name)
@@ -27,6 +32,39 @@ def _platform_spec() -> tuple[str, str, str, str]:
     ext = "zip" if goos == "windows" else "tar.gz"
     bin_name = "gemmux.exe" if goos == "windows" else "gemmux"
     return goos, goarch, ext, bin_name
+
+
+def _extract_single_binary(archive_path: Path, ext: str, bin_name: str, dest: Path) -> None:
+    """Safely extract only the exact binary member as a regular file (no path traversal or symlinks)."""
+    tmp_dest = dest.with_suffix(dest.suffix + ".tmp")
+    if ext == "tar.gz":
+        with tarfile.open(archive_path, "r:gz") as tf:
+            member = None
+            for m in tf.getmembers():
+                clean = m.name.lstrip("./")
+                if clean == bin_name and m.isfile():
+                    member = m
+                    break
+            if member is None:
+                raise RuntimeError(f"Binary {bin_name!r} not found as regular file in archive")
+            src = tf.extractfile(member)
+            if src is None:
+                raise RuntimeError(f"Could not read {bin_name!r} from archive")
+            with src, open(tmp_dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+    else:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            match = None
+            for info in zf.infolist():
+                clean = info.filename.lstrip("./")
+                if clean == bin_name and not info.is_dir():
+                    match = info
+                    break
+            if match is None:
+                raise RuntimeError(f"Binary {bin_name!r} not found in archive")
+            with zf.open(match, "r") as src, open(tmp_dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+    os.replace(tmp_dest, dest)
 
 
 def _ensure_binary() -> Path:
@@ -43,29 +81,24 @@ def _ensure_binary() -> Path:
 
     print(f"[gemmux] Downloading v{VERSION} ({goos}/{goarch})...", file=sys.stderr)
     urllib.request.urlretrieve(f"{base}/{archive_name}", archive_path)
-    sums_text = urllib.request.urlopen(f"{base}/checksums.txt").read().decode("utf-8")
+    with urllib.request.urlopen(f"{base}/checksums.txt", timeout=30) as resp:
+        sums_text = resp.read().decode("utf-8")
 
     expected = None
     for line in sums_text.splitlines():
         parts = line.strip().split()
         if len(parts) == 2 and parts[1] == archive_name:
-            expected = parts[0]
+            expected = parts[0].lower()
             break
     if not expected:
         raise RuntimeError(f"SHA-256 entry missing for {archive_name}")
 
-    actual = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    actual = hashlib.sha256(archive_path.read_bytes()).hexdigest().lower()
     if actual != expected:
         archive_path.unlink(missing_ok=True)
         raise RuntimeError(f"SHA-256 mismatch for {archive_name}")
 
-    if ext == "tar.gz":
-        with tarfile.open(archive_path, "r:gz") as tf:
-            tf.extract(bin_name, path=cache_dir)
-    else:
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extract(bin_name, path=cache_dir)
-
+    _extract_single_binary(archive_path, ext, bin_name, bin_path)
     archive_path.unlink(missing_ok=True)
     bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return bin_path

@@ -2,15 +2,20 @@ package admin
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gemmux/gemmux/internal/catalog"
 	"github.com/gemmux/gemmux/internal/config"
@@ -18,7 +23,20 @@ import (
 	"github.com/gemmux/gemmux/internal/ledger"
 	"github.com/gemmux/gemmux/internal/scheduler"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
+	"github.com/gemmux/gemmux/internal/wasmhost"
 )
+
+const testAdminSecret = "test-admin-secret-01"
+
+func setTestAdminSecret(t *testing.T, cfgMgr *config.Manager) {
+	t.Helper()
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
+		return nil
+	}); err != nil {
+		t.Fatalf("set test admin secret: %v", err)
+	}
+}
 
 func TestAdminAuthAndModelUpsert(t *testing.T) {
 	dir := t.TempDir()
@@ -26,6 +44,7 @@ func TestAdminAuthAndModelUpsert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
+	setTestAdminSecret(t, cfgMgr)
 	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
 	if err != nil {
 		t.Fatalf("open ledger: %v", err)
@@ -43,7 +62,7 @@ func TestAdminAuthAndModelUpsert(t *testing.T) {
 
 	// Authorized dashboard check.
 	req := httptest.NewRequest(http.MethodGet, "/api/admin/v1/dashboard", nil)
-	req.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	req.Header.Set("X-Admin-Secret", testAdminSecret)
 	rec200 := httptest.NewRecorder()
 	h.ServeHTTP(rec200, req)
 	if rec200.Code != http.StatusOK {
@@ -53,7 +72,7 @@ func TestAdminAuthAndModelUpsert(t *testing.T) {
 	// Upsert a custom alias model and confirm persistence in config.yaml.
 	upsertReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/models/upsert",
 		bytes.NewReader([]byte(`{"id":"custom-carbon","upstream_model":"gemini-4-carbon","enabled":true}`)))
-	upsertReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	upsertReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	recUpsert := httptest.NewRecorder()
 	h.ServeHTTP(recUpsert, upsertReq)
 	if recUpsert.Code != http.StatusOK {
@@ -91,6 +110,7 @@ func TestAdminFetchModelsSanitizesProxyAndTransportErrors(t *testing.T) {
 		t.Fatalf("load config: %v", err)
 	}
 	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
 		c.Upstreams.AIStudio = []config.AIStudioChannel{
 			{
 				ID:       "ais-bad-proxy",
@@ -130,7 +150,7 @@ func TestAdminFetchModelsSanitizesProxyAndTransportErrors(t *testing.T) {
 	// 1. Malformed proxy_url -> HTTP 400 with credentials redacted.
 	req400 := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models",
 		bytes.NewReader([]byte(`{"channel_id":"ais-bad-proxy"}`)))
-	req400.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	req400.Header.Set("X-Admin-Secret", testAdminSecret)
 	rec400 := httptest.NewRecorder()
 	h.ServeHTTP(rec400, req400)
 	if rec400.Code != http.StatusBadRequest {
@@ -154,7 +174,7 @@ func TestAdminFetchModelsSanitizesProxyAndTransportErrors(t *testing.T) {
 	// 2. Unreachable proxy -> HTTP 502 with credentials and query params redacted, diagnostics preserved.
 	req502 := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models",
 		bytes.NewReader([]byte(`{"channel_id":"ais-dead-proxy"}`)))
-	req502.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	req502.Header.Set("X-Admin-Secret", testAdminSecret)
 	rec502 := httptest.NewRecorder()
 	h.ServeHTTP(rec502, req502)
 	if rec502.Code != http.StatusBadGateway {
@@ -588,6 +608,7 @@ func TestAdminPutConfigRotatesExplicitSecrets(t *testing.T) {
 				ExpressAPIKey: "vtx-old",
 			},
 		}
+		c.Server.AdminSecret = testAdminSecret
 		return nil
 	}); err != nil {
 		t.Fatalf("seed config: %v", err)
@@ -624,7 +645,7 @@ func TestAdminPutConfigRotatesExplicitSecrets(t *testing.T) {
 	}`
 
 	req := httptest.NewRequest(http.MethodPut, "/api/admin/v1/config", strings.NewReader(rotatePayload))
-	req.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	req.Header.Set("X-Admin-Secret", testAdminSecret)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -654,7 +675,7 @@ func TestAdminPutConfigRotatesExplicitSecrets(t *testing.T) {
 	// Old admin_secret must now be rejected; new admin_secret must be accepted.
 	oldAuthRec := httptest.NewRecorder()
 	oldAuthReq := httptest.NewRequest(http.MethodGet, "/api/admin/v1/config", nil)
-	oldAuthReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	oldAuthReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	h.ServeHTTP(oldAuthRec, oldAuthReq)
 	if oldAuthRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with old secret, got %d", oldAuthRec.Code)
@@ -677,6 +698,7 @@ func TestAdminCreateTokenReturnsPlaintextOnceThenRedacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
+	setTestAdminSecret(t, cfgMgr)
 	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
 	if err != nil {
 		t.Fatalf("open ledger: %v", err)
@@ -687,7 +709,7 @@ func TestAdminCreateTokenReturnsPlaintextOnceThenRedacts(t *testing.T) {
 
 	createReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/tokens",
 		strings.NewReader(`{"name":"Laptop CLI","budget":{"daily_usd":15}}`))
-	createReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	createReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	createRec := httptest.NewRecorder()
 	h.ServeHTTP(createRec, createReq)
 	if createRec.Code != http.StatusCreated {
@@ -703,7 +725,7 @@ func TestAdminCreateTokenReturnsPlaintextOnceThenRedacts(t *testing.T) {
 
 	// Subsequent GET /config must not return the plaintext key.
 	getReq := httptest.NewRequest(http.MethodGet, "/api/admin/v1/config", nil)
-	getReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	getReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	getRec := httptest.NewRecorder()
 	h.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusOK {
@@ -721,6 +743,7 @@ func TestAdminDesktopInjectResolvesTokenIDServerSide(t *testing.T) {
 		t.Fatalf("load config: %v", err)
 	}
 	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
 		c.Tokens = []config.ClientToken{
 			{ID: "tok-disabled", Name: "Disabled", Key: "gm-sk-disabled", Enabled: false},
 			{ID: "tok-workstation", Name: "Workstation", Key: "gm-sk-resolved-secret-777", Enabled: true},
@@ -745,10 +768,11 @@ func TestAdminDesktopInjectResolvesTokenIDServerSide(t *testing.T) {
 	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
 	h.AttachV03Modules(nil, inj)
 
-	// 1. Inject by token_id without sending plaintext api_key.
+	// 1. Inject by token_id without sending plaintext api_key (direct loopback).
 	req := httptest.NewRequest(http.MethodPost, "/api/admin/v1/desktop/inject",
 		strings.NewReader(`{"tool_id":"claude-code","base_url":"http://127.0.0.1:8080","token_id":"tok-workstation"}`))
-	req.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	req.RemoteAddr = "127.0.0.1:51234"
+	req.Header.Set("X-Admin-Secret", testAdminSecret)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -765,7 +789,8 @@ func TestAdminDesktopInjectResolvesTokenIDServerSide(t *testing.T) {
 	// 2. Disabled token_id must be rejected.
 	disReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/desktop/inject",
 		strings.NewReader(`{"tool_id":"claude-code","base_url":"http://127.0.0.1:8080","token_id":"tok-disabled"}`))
-	disReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	disReq.RemoteAddr = "127.0.0.1:51234"
+	disReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	disRec := httptest.NewRecorder()
 	h.ServeHTTP(disRec, disReq)
 	if disRec.Code != http.StatusBadRequest {
@@ -775,7 +800,8 @@ func TestAdminDesktopInjectResolvesTokenIDServerSide(t *testing.T) {
 	// 3. Unknown token_id must be rejected.
 	missReq := httptest.NewRequest(http.MethodPost, "/api/admin/v1/desktop/inject",
 		strings.NewReader(`{"tool_id":"claude-code","base_url":"http://127.0.0.1:8080","token_id":"does-not-exist"}`))
-	missReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	missReq.RemoteAddr = "127.0.0.1:51234"
+	missReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	missRec := httptest.NewRecorder()
 	h.ServeHTTP(missRec, missReq)
 	if missRec.Code != http.StatusBadRequest {
@@ -813,6 +839,7 @@ func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
+	setTestAdminSecret(t, cfgMgr)
 	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
 	if err != nil {
 		t.Fatalf("open ledger: %v", err)
@@ -832,7 +859,7 @@ func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
 			"keys": [{"id": "k1", "api_key": "AIzaSy-REPLACE-ME", "enabled": true}]
 		}
 	}`))
-	phReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	phReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	phRec := httptest.NewRecorder()
 	h.ServeHTTP(phRec, phReq)
 	if phRec.Code != http.StatusOK {
@@ -855,7 +882,7 @@ func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
 			"keys": [{"id": "k1", "api_key": "AIzaSySuperSecretBadKey", "enabled": true}]
 		}
 	}`))
-	badReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	badReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	badRec := httptest.NewRecorder()
 	h.ServeHTTP(badRec, badReq)
 	if strings.Contains(badRec.Body.String(), "AIzaSySuperSecretBadKey") {
@@ -871,7 +898,7 @@ func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
 			"keys": [{"id": "ais-primary-k1", "api_key": "AIzaSyLiveValidKey999", "enabled": true}]
 		}
 	}`))
-	okReq.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	okReq.Header.Set("X-Admin-Secret", testAdminSecret)
 	okRec := httptest.NewRecorder()
 	h.ServeHTTP(okRec, okReq)
 	if okRec.Code != http.StatusOK {
@@ -915,7 +942,7 @@ func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
 
 	// Broken Vertex channel MUST fail Discover Vertex Models instead of returning local pricing catalog.
 	brokenFetch := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models", strings.NewReader(`{"channel_id":"vtx-broken"}`))
-	brokenFetch.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	brokenFetch.Header.Set("X-Admin-Secret", testAdminSecret)
 	brokenRec := httptest.NewRecorder()
 	h.ServeHTTP(brokenRec, brokenFetch)
 	if brokenRec.Code == http.StatusOK {
@@ -927,7 +954,7 @@ func TestAdminUpstreamsTestAndVertexLiveDiscovery(t *testing.T) {
 
 	// Good Vertex channel passes live auth and returns catalog models, transitioning health to healthy.
 	goodFetch := httptest.NewRequest(http.MethodPost, "/api/admin/v1/upstreams/fetch-models", strings.NewReader(`{"channel_id":"vtx-good"}`))
-	goodFetch.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	goodFetch.Header.Set("X-Admin-Secret", testAdminSecret)
 	goodRec := httptest.NewRecorder()
 	h.ServeHTTP(goodRec, goodFetch)
 	if goodRec.Code != http.StatusOK {
@@ -960,6 +987,7 @@ func TestAdminHealthResetSingleAndBulk(t *testing.T) {
 		t.Fatalf("load config: %v", err)
 	}
 	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
 		c.Upstreams.AIStudio = []config.AIStudioChannel{
 			{
 				ID:      "ais-pool",
@@ -997,7 +1025,7 @@ func TestAdminHealthResetSingleAndBulk(t *testing.T) {
 	// 1. Reset only the cooled-down key via unique_key.
 	reqSingle := httptest.NewRequest(http.MethodPost, "/api/admin/v1/health/reset",
 		strings.NewReader(`{"unique_key":"aistudio:ais-pool:k-cool"}`))
-	reqSingle.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	reqSingle.Header.Set("X-Admin-Secret", testAdminSecret)
 	recSingle := httptest.NewRecorder()
 	h.ServeHTTP(recSingle, reqSingle)
 	if recSingle.Code != http.StatusOK {
@@ -1023,7 +1051,7 @@ func TestAdminHealthResetSingleAndBulk(t *testing.T) {
 	// 2. Put k-cool back in rpm_cooldown, then reset all dead keys with empty body.
 	sched.ReportFailure(cCool, http.StatusTooManyRequests, nil, []byte("rate limit per minute"))
 	reqBulk := httptest.NewRequest(http.MethodPost, "/api/admin/v1/health/reset", nil)
-	reqBulk.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	reqBulk.Header.Set("X-Admin-Secret", testAdminSecret)
 	recBulk := httptest.NewRecorder()
 	h.ServeHTTP(recBulk, reqBulk)
 	if recBulk.Code != http.StatusOK {
@@ -1050,6 +1078,7 @@ func TestAdminUsageFiltersAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
+	setTestAdminSecret(t, cfgMgr)
 	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
 	if err != nil {
 		t.Fatalf("open ledger: %v", err)
@@ -1074,7 +1103,7 @@ func TestAdminUsageFiltersAndPagination(t *testing.T) {
 	// Filter by token_id, channel_id, model, status_code, limit=1 -> returns newest match + next_before_id.
 	req := httptest.NewRequest(http.MethodGet,
 		"/api/admin/v1/usage?token_id=tok-a&channel_id=vtx-1&model=gemini-2.5-pro&status_code=200&limit=1", nil)
-	req.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	req.Header.Set("X-Admin-Secret", testAdminSecret)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -1094,7 +1123,7 @@ func TestAdminUsageFiltersAndPagination(t *testing.T) {
 	// Follow next_before_id cursor to page 2 -> returns req_1001 and omits next_before_id.
 	req2 := httptest.NewRequest(http.MethodGet,
 		"/api/admin/v1/usage?token_id=tok-a&channel_id=vtx-1&model=gemini-2.5-pro&status_code=200&limit=1&before_id="+strings.TrimSpace(strconv.FormatInt(page1.NextBeforeID, 10)), nil)
-	req2.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	req2.Header.Set("X-Admin-Secret", testAdminSecret)
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
@@ -1113,10 +1142,368 @@ func TestAdminUsageFiltersAndPagination(t *testing.T) {
 
 	// Invalid status_code returns 400.
 	reqBad := httptest.NewRequest(http.MethodGet, "/api/admin/v1/usage?status_code=notanumber", nil)
-	reqBad.Header.Set("X-Admin-Secret", "gemmux-change-me")
+	reqBad.Header.Set("X-Admin-Secret", testAdminSecret)
 	recBad := httptest.NewRecorder()
 	h.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid status_code, got %d", recBad.Code)
+	}
+}
+
+func TestAdminModelUpsertPreservesOmittedOverridesAndClearsExplicitNulls(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgMgr, err := config.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	deposit := 0.75
+	interactions := true
+	openaiCompat := false
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
+		c.Models = []config.ModelConfig{
+			{
+				ID:                   "gemini-2.5-pro",
+				UpstreamModel:        "gemini-2.5-pro-preview",
+				Enabled:              false,
+				Backends:             []string{"aistudio"},
+				DepositUSD:           &deposit,
+				SupportsInteractions: &interactions,
+				SupportsOpenAICompat: &openaiCompat,
+				Pricing: &config.PricingOverride{
+					InputPer1M:  2.5,
+					OutputPer1M: 12.5,
+				},
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+
+	// 1. Re-enable with minimal payload (case-insensitive ID) -> must preserve all omitted overrides.
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/v1/models/upsert",
+		bytes.NewReader([]byte(`{"id":"GEMINI-2.5-PRO","upstream_model":"gemini-2.5-pro","enabled":true}`)))
+	req.Header.Set("X-Admin-Secret", testAdminSecret)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var parsed struct {
+		Models []config.ModelConfig `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(parsed.Models) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(parsed.Models))
+	}
+	got := parsed.Models[0]
+	if got.ID != "gemini-2.5-pro" || got.UpstreamModel != "gemini-2.5-pro" || !got.Enabled {
+		t.Fatalf("unexpected core fields: %+v", got)
+	}
+	if len(got.Backends) != 1 || got.Backends[0] != "aistudio" {
+		t.Fatalf("expected backends preserved as [aistudio], got %v", got.Backends)
+	}
+	if got.DepositUSD == nil || *got.DepositUSD != 0.75 {
+		t.Fatalf("expected deposit_usd preserved as 0.75, got %v", got.DepositUSD)
+	}
+	if got.SupportsInteractions == nil || !*got.SupportsInteractions {
+		t.Fatalf("expected supports_interactions preserved as true, got %v", got.SupportsInteractions)
+	}
+	if got.SupportsOpenAICompat == nil || *got.SupportsOpenAICompat {
+		t.Fatalf("expected supports_openai_compat preserved as false, got %v", got.SupportsOpenAICompat)
+	}
+	if got.Pricing == nil || got.Pricing.InputPer1M != 2.5 || got.Pricing.OutputPer1M != 12.5 {
+		t.Fatalf("expected pricing override preserved, got %+v", got.Pricing)
+	}
+
+	// 2. Explicitly clear backends ([]) and deposit_usd (null) while leaving pricing & capability flags omitted.
+	reqClear := httptest.NewRequest(http.MethodPost, "/api/admin/v1/models/upsert",
+		bytes.NewReader([]byte(`{"id":"gemini-2.5-pro","backends":[],"deposit_usd":null}`)))
+	reqClear.Header.Set("X-Admin-Secret", testAdminSecret)
+	recClear := httptest.NewRecorder()
+	h.ServeHTTP(recClear, reqClear)
+	if recClear.Code != http.StatusOK {
+		t.Fatalf("expected 200 on clear, got %d: %s", recClear.Code, recClear.Body.String())
+	}
+	var parsedClear struct {
+		Models []config.ModelConfig `json:"models"`
+	}
+	if err := json.Unmarshal(recClear.Body.Bytes(), &parsedClear); err != nil {
+		t.Fatalf("decode clear response: %v", err)
+	}
+	got = parsedClear.Models[0]
+	if len(got.Backends) != 0 {
+		t.Fatalf("expected backends cleared, got %v", got.Backends)
+	}
+	if got.DepositUSD != nil {
+		t.Fatalf("expected deposit_usd cleared to nil, got %v", *got.DepositUSD)
+	}
+	if !got.Enabled || got.UpstreamModel != "gemini-2.5-pro" {
+		t.Fatalf("expected omitted enabled & upstream_model preserved, got %+v", got)
+	}
+	if got.SupportsInteractions == nil || !*got.SupportsInteractions || got.Pricing == nil || got.Pricing.InputPer1M != 2.5 {
+		t.Fatalf("expected omitted capability & pricing overrides preserved, got %+v", got)
+	}
+
+	// 3. Negative deposit_usd returns HTTP 400.
+	reqNeg := httptest.NewRequest(http.MethodPost, "/api/admin/v1/models/upsert",
+		bytes.NewReader([]byte(`{"id":"gemini-2.5-pro","deposit_usd":-1}`)))
+	reqNeg.Header.Set("X-Admin-Secret", testAdminSecret)
+	recNeg := httptest.NewRecorder()
+	h.ServeHTTP(recNeg, reqNeg)
+	if recNeg.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative deposit_usd, got %d", recNeg.Code)
+	}
+}
+
+func TestAdminDeleteModel(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgMgr, err := config.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	err = cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
+		c.Models = []config.ModelConfig{
+			{ID: "gemini-2.5-pro", UpstreamModel: "gemini-2.5-pro", Enabled: true},
+			{ID: "prod-fast", UpstreamModel: "gemini-2.5-flash-lite", Enabled: false},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+
+	// 1. Delete unknown model -> HTTP 404.
+	req404 := httptest.NewRequest(http.MethodDelete, "/api/admin/v1/models/does-not-exist", nil)
+	req404.Header.Set("X-Admin-Secret", testAdminSecret)
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown model, got %d: %s", rec404.Code, rec404.Body.String())
+	}
+
+	// 2. Delete existing model case-insensitively -> HTTP 200 with remaining models persisted.
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/admin/v1/models/PROD-FAST", nil)
+	reqDel.Header.Set("X-Admin-Secret", testAdminSecret)
+	recDel := httptest.NewRecorder()
+	h.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on delete, got %d: %s", recDel.Code, recDel.Body.String())
+	}
+
+	var parsed struct {
+		Models []config.ModelConfig `json:"models"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode delete response: %v", err)
+	}
+	if len(parsed.Models) != 1 || parsed.Models[0].ID != "gemini-2.5-pro" {
+		t.Fatalf("expected only gemini-2.5-pro remaining, got %+v", parsed.Models)
+	}
+
+	// Confirm persisted to disk.
+	reloaded, err := config.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("reload config from disk: %v", err)
+	}
+	if len(reloaded.Models) != 1 || reloaded.Models[0].ID != "gemini-2.5-pro" {
+		t.Fatalf("expected deletion persisted to disk, got %+v", reloaded.Models)
+	}
+}
+
+func TestAdminPluginsUnifiedStatusAndRegistrySync(t *testing.T) {
+	dir := t.TempDir()
+	wasmSrc := filepath.Join(dir, "dlp-mask-src.wasm")
+	cmd := exec.Command("go", "build", "-o", wasmSrc, "../../plugins/examples/dlp-mask")
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile wasip1 plugin: %v\n%s", err, string(out))
+	}
+	wasmBytes, err := os.ReadFile(wasmSrc)
+	if err != nil {
+		t.Fatalf("read wasm: %v", err)
+	}
+	sum := sha256.Sum256(wasmBytes)
+	validSHA := hex.EncodeToString(sum[:])
+
+	var regSrv *httptest.Server
+	regSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			_ = json.NewEncoder(w).Encode(wasmhost.RegistryIndex{
+				SchemaVersion: 1,
+				GeneratedAt:   "2026-12-28T00:00:00Z",
+				Plugins: []wasmhost.RegistryPluginEntry{
+					{
+						ID:           "dlp-mask",
+						Name:         "DLP Mask",
+						Version:      "1.0.0",
+						Description:  "Mask PII",
+						Hooks:        []string{"request_json"},
+						AllowHTTP:    true,
+						AllowedHosts: []string{"hooks.slack.com", "events.pagerduty.com"},
+						WASMURL:      regSrv.URL + "/dlp-mask.wasm",
+						SHA256:       validSHA,
+						SizeBytes:    int64(len(wasmBytes)),
+					},
+				},
+			})
+		case "/dlp-mask.wasm":
+			_, _ = w.Write(wasmBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer regSrv.Close()
+
+	cfgMgr, err := config.LoadOrCreate(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	defer cfgMgr.Close()
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = testAdminSecret
+		c.Plugins.Dir = filepath.Join(dir, "plugins")
+		c.Plugins.RegistryURL = regSrv.URL + "/index.json"
+		return nil
+	}); err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+
+	led, err := ledger.Open(filepath.Join(dir, "gemmux.db"))
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	defer led.Close()
+
+	wm, err := wasmhost.New(context.Background(), cfgMgr)
+	if err != nil {
+		t.Fatalf("wasmhost.New: %v", err)
+	}
+	defer wm.Close(context.Background())
+	wm.SetRegistryClientFactory(func(time.Duration) *http.Client { return regSrv.Client() })
+
+	h := New(cfgMgr, catalog.New(), scheduler.New(), led, proxy.NewPool())
+	h.AttachV03Modules(wm, nil)
+
+	doReq := func(method, path string, body []byte) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("X-Admin-Secret", testAdminSecret)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Before registry fetch, GET /api/admin/v1/plugins omits registry_plugins.
+	recBefore := doReq(http.MethodGet, "/api/admin/v1/plugins", nil)
+	if recBefore.Code != http.StatusOK {
+		t.Fatalf("GET /plugins: %d %s", recBefore.Code, recBefore.Body.String())
+	}
+	var rawBefore map[string]json.RawMessage
+	if err := json.Unmarshal(recBefore.Body.Bytes(), &rawBefore); err != nil {
+		t.Fatalf("decode before: %v", err)
+	}
+	if _, hasReg := rawBefore["registry_plugins"]; hasReg {
+		t.Fatalf("expected registry_plugins omitted before first fetch")
+	}
+
+	// 2. Fetch registry index to warm cache.
+	recReg := doReq(http.MethodGet, "/api/admin/v1/plugins/registry", nil)
+	if recReg.Code != http.StatusOK {
+		t.Fatalf("GET /plugins/registry: %d %s", recReg.Code, recReg.Body.String())
+	}
+
+	// 3. Install with restricted host subset returns unified plugins + registry_plugins (installed=true).
+	installBody, _ := json.Marshal(wasmhost.InstallRequest{
+		ID:           "dlp-mask",
+		Name:         "DLP Mask",
+		WASMURL:      regSrv.URL + "/dlp-mask.wasm",
+		SHA256:       validSHA,
+		Hooks:        []string{"request_json"},
+		AllowHTTP:    true,
+		AllowedHosts: []string{"hooks.slack.com"},
+	})
+	recInstall := doReq(http.MethodPost, "/api/admin/v1/plugins/install", installBody)
+	if recInstall.Code != http.StatusOK {
+		t.Fatalf("POST /plugins/install: %d %s", recInstall.Code, recInstall.Body.String())
+	}
+	var installResp struct {
+		Plugins         []wasmhost.PluginStatus        `json:"plugins"`
+		RegistryPlugins []wasmhost.RegistryPluginEntry `json:"registry_plugins"`
+	}
+	if err := json.Unmarshal(recInstall.Body.Bytes(), &installResp); err != nil {
+		t.Fatalf("decode install resp: %v", err)
+	}
+	if len(installResp.Plugins) != 1 || len(installResp.Plugins[0].AllowedHosts) != 1 || installResp.Plugins[0].AllowedHosts[0] != "hooks.slack.com" {
+		t.Fatalf("unexpected installed plugins: %+v", installResp.Plugins)
+	}
+	if len(installResp.RegistryPlugins) != 1 || !installResp.RegistryPlugins[0].Installed {
+		t.Fatalf("expected registry_plugins[0].installed=true on install, got %+v", installResp.RegistryPlugins)
+	}
+
+	// 4. Toggle and reload also include synchronized registry_plugins.
+	recToggle := doReq(http.MethodPost, "/api/admin/v1/plugins/toggle", []byte(`{"name":"dlp-mask","enabled":false}`))
+	if recToggle.Code != http.StatusOK {
+		t.Fatalf("POST /plugins/toggle: %d %s", recToggle.Code, recToggle.Body.String())
+	}
+	var toggleResp struct {
+		Plugins         []wasmhost.PluginStatus        `json:"plugins"`
+		RegistryPlugins []wasmhost.RegistryPluginEntry `json:"registry_plugins"`
+	}
+	_ = json.Unmarshal(recToggle.Body.Bytes(), &toggleResp)
+	if len(toggleResp.Plugins) != 1 || toggleResp.Plugins[0].Enabled || len(toggleResp.RegistryPlugins) != 1 || !toggleResp.RegistryPlugins[0].Installed {
+		t.Fatalf("unexpected toggle response: %+v", toggleResp)
+	}
+
+	recReload := doReq(http.MethodPost, "/api/admin/v1/plugins/reload", nil)
+	if recReload.Code != http.StatusOK {
+		t.Fatalf("POST /plugins/reload: %d %s", recReload.Code, recReload.Body.String())
+	}
+
+	// 5. Delete immediately returns plugins=[] and registry_plugins[0].installed=false.
+	recDel := doReq(http.MethodDelete, "/api/admin/v1/plugins/dlp-mask", nil)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("DELETE /plugins/dlp-mask: %d %s", recDel.Code, recDel.Body.String())
+	}
+	var delResp struct {
+		Plugins         []wasmhost.PluginStatus        `json:"plugins"`
+		RegistryPlugins []wasmhost.RegistryPluginEntry `json:"registry_plugins"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("decode delete resp: %v", err)
+	}
+	if len(delResp.Plugins) != 0 {
+		t.Fatalf("expected 0 plugins after delete, got %+v", delResp.Plugins)
+	}
+	if len(delResp.RegistryPlugins) != 1 || delResp.RegistryPlugins[0].Installed {
+		t.Fatalf("expected registry_plugins[0].installed=false after delete, got %+v", delResp.RegistryPlugins)
 	}
 }

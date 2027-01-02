@@ -19,9 +19,9 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 
+	"github.com/gemmux/gemmux-sdk/vertexnorm"
 	"github.com/gemmux/gemmux/internal/config"
 	"github.com/gemmux/gemmux/internal/upstream/proxy"
-	"github.com/gemmux/gemmux-sdk/vertexnorm"
 )
 
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
@@ -91,7 +91,7 @@ func (t *Transport) Do(
 	if err != nil {
 		return nil, targetURL, err
 	}
-	copyForwardHeaders(req.Header, headers)
+	proxy.CopyForwardHeaders(req.Header, headers)
 	if req.Header.Get("Content-Type") == "" && len(sendBody) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -315,21 +315,4 @@ func tokenCacheKey(ch *config.VertexChannel) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(ch.ID + "|" + ch.AuthType + "|" + ch.CredentialsFile + "|" + ch.CredentialsJSON + "|" + ch.ProxyURL))
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-func copyForwardHeaders(dst, src http.Header) {
-	if src == nil {
-		return
-	}
-	for k, vals := range src {
-		switch strings.ToLower(k) {
-		case "host", "content-length", "connection", "keep-alive", "proxy-authenticate",
-			"proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
-			"authorization", "x-goog-api-key", "x-api-key", "accept-encoding":
-			continue
-		}
-		for _, v := range vals {
-			dst.Add(k, v)
-		}
-	}
 }

@@ -759,3 +759,47 @@ func TestValidateRejectsPlaceholderKeysAndMissingCredentialsFile(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateRejectsEmptyOrDuplicateClientTokenID(t *testing.T) {
+	t.Run("empty id", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Tokens = []ClientToken{
+			{ID: "", Name: "No ID", Key: "gm-sk-1", Enabled: true},
+		}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "empty id") {
+			t.Fatalf("expected empty id validation error, got %v", err)
+		}
+	})
+
+	t.Run("whitespace-only id", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Tokens = []ClientToken{
+			{ID: "   \t ", Name: "Blank ID", Key: "gm-sk-1", Enabled: true},
+		}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "empty id") {
+			t.Fatalf("expected whitespace-only id validation error, got %v", err)
+		}
+	})
+
+	t.Run("duplicate id", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Tokens = []ClientToken{
+			{ID: "team-a", Name: "Team A 1", Key: "gm-sk-1", Enabled: true},
+			{ID: "team-a", Name: "Team A 2", Key: "gm-sk-2", Enabled: true},
+		}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "duplicate client token id") {
+			t.Fatalf("expected duplicate id validation error, got %v", err)
+		}
+	})
+
+	t.Run("duplicate id after trimming whitespace", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Tokens = []ClientToken{
+			{ID: "team-a", Name: "Team A 1", Key: "gm-sk-1", Enabled: true},
+			{ID: " team-a ", Name: "Team A 2", Key: "gm-sk-2", Enabled: true},
+		}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "duplicate client token id") {
+			t.Fatalf("expected duplicate trimmed id validation error, got %v", err)
+		}
+	})
+}

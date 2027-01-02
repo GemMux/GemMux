@@ -7,12 +7,16 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gemmux/gemmux/internal/catalog"
@@ -40,7 +44,15 @@ type Handler struct {
 	wasm        *wasmhost.Manager
 	injector    *desktop.Injector
 	mux         *http.ServeMux
+
+	authMu     sync.Mutex
+	failedAuth map[string][]time.Time
 }
+
+const (
+	adminAuthMaxFailures = 20
+	adminAuthWindow      = time.Minute
+)
 
 // New constructs the Admin REST API handler.
 func New(cfgMgr *config.Manager, cat *catalog.Catalog, sched *scheduler.Scheduler, led *ledger.Ledger, pool *proxy.Pool) *Handler {
@@ -52,6 +64,7 @@ func New(cfgMgr *config.Manager, cat *catalog.Catalog, sched *scheduler.Schedule
 		proxyPool:   pool,
 		vertexTrans: vertex.New(pool),
 		mux:         http.NewServeMux(),
+		failedAuth:  make(map[string][]time.Time),
 	}
 	h.routes()
 	return h
@@ -70,6 +83,8 @@ func (h *Handler) AttachV03Modules(wm *wasmhost.Manager, inj *desktop.Injector) 
 }
 
 func (h *Handler) routes() {
+	h.mux.HandleFunc("GET /api/admin/v1/auth/status", h.handleAuthStatus)
+	h.mux.HandleFunc("POST /api/admin/v1/auth/change-secret", h.handleChangeSecret)
 	h.mux.HandleFunc("GET /api/admin/v1/dashboard", h.handleDashboard)
 	h.mux.HandleFunc("POST /api/admin/v1/health/reset", h.handleHealthReset)
 	h.mux.HandleFunc("GET /api/admin/v1/config", h.handleGetConfig)
@@ -82,6 +97,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/admin/v1/upstreams/test", h.handleTestUpstream)
 	h.mux.HandleFunc("POST /api/admin/v1/upstreams/fetch-models", h.handleFetchModels)
 	h.mux.HandleFunc("POST /api/admin/v1/models/upsert", h.handleUpsertModel)
+	h.mux.HandleFunc("DELETE /api/admin/v1/models/{id}", h.handleDeleteModel)
 	h.mux.HandleFunc("POST /api/admin/v1/tokens", h.handleCreateToken)
 	h.mux.HandleFunc("DELETE /api/admin/v1/tokens/{id}", h.handleDeleteToken)
 	h.mux.HandleFunc("GET /api/admin/v1/files", h.handleFilesStatus)
@@ -97,12 +113,23 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/admin/v1/desktop/restore", h.handleDesktopRestore)
 }
 
+func (h *Handler) pluginsStatusPayload(extra map[string]any) map[string]any {
+	payload := map[string]any{"plugins": h.wasm.Snapshot()}
+	if reg := h.wasm.CachedRegistryPlugins(); reg != nil {
+		payload["registry_plugins"] = reg
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	return payload
+}
+
 func (h *Handler) handlePluginsStatus(w http.ResponseWriter, _ *http.Request) {
 	if h.wasm == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"plugins": []any{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +141,7 @@ func (h *Handler) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handlePluginsRegistry(w http.ResponseWriter, r *http.Request) {
@@ -145,7 +172,7 @@ func (h *Handler) handlePluginsInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugin": st, "plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(map[string]any{"plugin": st}))
 }
 
 func (h *Handler) handlePluginsToggle(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +192,7 @@ func (h *Handler) handlePluginsToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handlePluginsDelete(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +205,7 @@ func (h *Handler) handlePluginsDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plugins": h.wasm.Snapshot()})
+	writeJSON(w, http.StatusOK, h.pluginsStatusPayload(nil))
 }
 
 func (h *Handler) handleDesktopClients(w http.ResponseWriter, _ *http.Request) {
@@ -190,6 +217,10 @@ func (h *Handler) handleDesktopClients(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) handleDesktopInject(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackAdminRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "local CLI config injection is restricted to direct loopback (127.0.0.1 / ::1) requests"})
+		return
+	}
 	if h.injector == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "desktop injector unavailable"})
 		return
@@ -253,6 +284,10 @@ func (e *injectResolveError) Error() string {
 }
 
 func (h *Handler) handleDesktopRestore(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackAdminRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "local CLI config restoration is restricted to direct loopback (127.0.0.1 / ::1) requests"})
+		return
+	}
 	if h.injector == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "desktop injector unavailable"})
 		return
@@ -290,17 +325,58 @@ func (h *Handler) handleLiveStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if isMutatingMethod(r.Method) && !isAllowedOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin admin mutation rejected"})
+		return
+	}
+	ip := clientIP(r)
+	if h.isAuthRateLimited(ip) {
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed authentication attempts; retry in 60 seconds"})
+		return
+	}
 	if !h.authorized(r) {
+		h.recordAuthFailure(ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or missing admin secret"})
+		return
+	}
+	h.clearAuthFailures(ip)
+	if h.isDefaultAdminSecret() && !isAllowedDuringSecretRotation(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":                    "default admin secret active; rotate server.admin_secret via POST /api/admin/v1/auth/change-secret first",
+			"must_change_admin_secret": true,
+		})
 		return
 	}
 	h.mux.ServeHTTP(w, r)
 }
 
+func isAllowedDuringSecretRotation(r *http.Request) bool {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/admin/v1/auth/status":
+		return true
+	case r.Method == http.MethodPost && r.URL.Path == "/api/admin/v1/auth/change-secret":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackAdminRequest(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get("Forwarded")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(clientIP(r), "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 func (h *Handler) authorized(r *http.Request) bool {
 	secret := strings.TrimSpace(h.cfgMgr.Get().Server.AdminSecret)
+	// Fail-closed: never grant unauthenticated admin access if admin_secret is empty.
 	if secret == "" {
-		return true
+		return false
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Admin-Secret"))
 	if provided == "" {
@@ -310,6 +386,135 @@ func (h *Handler) authorized(r *http.Request) bool {
 		}
 	}
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) == 1
+}
+
+func (h *Handler) isDefaultAdminSecret() bool {
+	return strings.TrimSpace(h.cfgMgr.Get().Server.AdminSecret) == config.DefaultAdminSecret
+}
+
+func (h *Handler) handleAuthStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"must_change_admin_secret": h.isDefaultAdminSecret(),
+	})
+}
+
+func (h *Handler) handleChangeSecret(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NewSecret string `json:"new_secret"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	next := strings.TrimSpace(req.NewSecret)
+	if len(next) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new admin secret must be at least 8 characters"})
+		return
+	}
+	if next == config.DefaultAdminSecret || next == RedactedSecret {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new admin secret cannot be the default or redacted placeholder"})
+		return
+	}
+	if err := h.cfgMgr.Update(func(c *config.Config) error {
+		c.Server.AdminSecret = next
+		return nil
+	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                   "updated",
+		"must_change_admin_secret": false,
+	})
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	// Allow Wails desktop WebView origin.
+	if strings.EqualFold(u.Scheme, "wails") || strings.EqualFold(u.Hostname(), "wails.localhost") {
+		return true
+	}
+	if r.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	if ra := strings.TrimSpace(r.RemoteAddr); ra != "" {
+		return ra
+	}
+	return "local"
+}
+
+func (h *Handler) isAuthRateLimited(ip string) bool {
+	cutoff := time.Now().Add(-adminAuthWindow)
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	list := h.failedAuth[ip]
+	if len(list) == 0 {
+		return false
+	}
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(h.failedAuth, ip)
+		return false
+	}
+	h.failedAuth[ip] = kept
+	return len(kept) >= adminAuthMaxFailures
+}
+
+func (h *Handler) recordAuthFailure(ip string) {
+	now := time.Now()
+	cutoff := now.Add(-adminAuthWindow)
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	// Bound tracked IP entries to prevent memory growth under distributed scans.
+	if len(h.failedAuth) > 4096 {
+		for k, v := range h.failedAuth {
+			if len(v) == 0 || !v[len(v)-1].After(cutoff) {
+				delete(h.failedAuth, k)
+			}
+		}
+	}
+	list := h.failedAuth[ip]
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	h.failedAuth[ip] = append(kept, now)
+}
+
+func (h *Handler) clearAuthFailures(ip string) {
+	h.authMu.Lock()
+	delete(h.failedAuth, ip)
+	h.authMu.Unlock()
 }
 
 func (h *Handler) handleDashboard(w http.ResponseWriter, _ *http.Request) {
@@ -327,6 +532,7 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"must_change_admin_secret": h.isDefaultAdminSecret(),
 		"summary": map[string]any{
 			"aistudio_channels": len(cfg.Upstreams.AIStudio),
 			"vertex_channels":   len(cfg.Upstreams.Vertex),
@@ -615,12 +821,30 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 	}
 
 	savedLookup := req.AIStudio == nil
+	baseURLChanged := false
+	proxyURLChanged := false
 	if req.AIStudio != nil {
 		ch = *req.AIStudio
 		if existing != nil {
+			if restoredBase, err := restoreSanitizedURL(ch.BaseURL, existing.BaseURL, "base_url"); err == nil {
+				ch.BaseURL = restoredBase
+			}
 			if restoredProxy, err := restoreSanitizedURL(ch.ProxyURL, existing.ProxyURL, "proxy_url"); err == nil {
 				ch.ProxyURL = restoredProxy
 			}
+			normBase := func(u string) string {
+				u = strings.TrimRight(strings.TrimSpace(config.ResolveEnvOnly(u)), "/")
+				if u == "" {
+					return "https://generativelanguage.googleapis.com"
+				}
+				return u
+			}
+			normProxy := func(u string) string {
+				return strings.TrimSpace(config.ResolveSecretValue(u))
+			}
+			baseURLChanged = !strings.EqualFold(normBase(ch.BaseURL), normBase(existing.BaseURL))
+			proxyURLChanged = normProxy(ch.ProxyURL) != normProxy(existing.ProxyURL)
+
 			existingKeys := make(map[string]config.AIStudioKey, len(existing.Keys))
 			for _, k := range existing.Keys {
 				if k.ID != "" {
@@ -629,7 +853,9 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 			}
 			keysCopy := make([]config.AIStudioKey, len(ch.Keys))
 			for idx, k := range ch.Keys {
-				if k.APIKey == RedactedSecret {
+				// Never restore a saved redacted API key when the draft changed base_url
+				// or proxy_url (prevents exfiltrating a saved credential to an untrusted host/proxy).
+				if k.APIKey == RedactedSecret && !baseURLChanged && !proxyURLChanged {
 					if prev, ok := existingKeys[k.ID]; ok {
 						k.APIKey = prev.APIKey
 					} else if idx < len(existing.Keys) {
@@ -639,6 +865,14 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 				keysCopy[idx] = k
 			}
 			ch.Keys = keysCopy
+		}
+		// Expand ${ENV_VAR} / file:// references on unsaved draft probes.
+		ch.BaseURL = config.ResolveEnvOnly(ch.BaseURL)
+		ch.ProxyURL = config.ResolveSecretValue(ch.ProxyURL)
+		for i := range ch.Keys {
+			if ch.Keys[i].APIKey != RedactedSecret {
+				ch.Keys[i].APIKey = config.ResolveSecretValue(ch.Keys[i].APIKey)
+			}
 		}
 	} else if existing != nil {
 		ch = *existing
@@ -697,7 +931,11 @@ func (h *Handler) probeAIStudio(w http.ResponseWriter, r *http.Request, cfg *con
 
 	if targetKey.APIKey == RedactedSecret {
 		errMsg := "API key is redacted; enter an API key to test"
-		if savedLookup && ch.ID != "" {
+		if baseURLChanged {
+			errMsg = "base_url changed; re-enter the API key to probe a new endpoint"
+		} else if proxyURLChanged {
+			errMsg = "proxy_url changed; re-enter the API key to probe through a new proxy"
+		} else if savedLookup && ch.ID != "" {
 			h.scheduler.ReportProbeFailure(cand, errMsg)
 		}
 		writeJSON(w, http.StatusOK, upstreamTestResponse{
@@ -805,18 +1043,31 @@ func (h *Handler) probeVertex(w http.ResponseWriter, r *http.Request, cfg *confi
 	}
 
 	savedLookup := req.Vertex == nil
+	proxyURLChanged := false
 	if req.Vertex != nil {
 		ch = *req.Vertex
 		if existing != nil {
 			if restoredProxy, err := restoreSanitizedURL(ch.ProxyURL, existing.ProxyURL, "proxy_url"); err == nil {
 				ch.ProxyURL = restoredProxy
 			}
-			if ch.ExpressAPIKey == RedactedSecret {
-				ch.ExpressAPIKey = existing.ExpressAPIKey
+			proxyURLChanged = strings.TrimSpace(config.ResolveSecretValue(ch.ProxyURL)) != strings.TrimSpace(config.ResolveSecretValue(existing.ProxyURL))
+			if !proxyURLChanged {
+				if ch.ExpressAPIKey == RedactedSecret {
+					ch.ExpressAPIKey = existing.ExpressAPIKey
+				}
+				if ch.CredentialsJSON == RedactedSecret {
+					ch.CredentialsJSON = existing.CredentialsJSON
+				}
 			}
-			if ch.CredentialsJSON == RedactedSecret {
-				ch.CredentialsJSON = existing.CredentialsJSON
-			}
+		}
+		// Expand ${ENV_VAR} / file:// references on unsaved draft probes.
+		ch.ProxyURL = config.ResolveSecretValue(ch.ProxyURL)
+		if ch.ExpressAPIKey != RedactedSecret {
+			ch.ExpressAPIKey = config.ResolveSecretValue(ch.ExpressAPIKey)
+		}
+		ch.CredentialsFile = config.ResolveSecretValue(ch.CredentialsFile)
+		if ch.CredentialsJSON != RedactedSecret {
+			ch.CredentialsJSON = config.ResolveSecretValue(ch.CredentialsJSON)
 		}
 	} else if existing != nil {
 		ch = *existing
@@ -827,6 +1078,39 @@ func (h *Handler) probeVertex(w http.ResponseWriter, r *http.Request, cfg *confi
 
 	if strings.TrimSpace(ch.DefaultLocation) == "" {
 		ch.DefaultLocation = "global"
+	}
+	if !isValidVertexLocation(ch.DefaultLocation) {
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "vertex",
+			ChannelID: ch.ID,
+			KeyID:     "vertex-default",
+			Error:     "invalid default_location: must be a lowercase Google Cloud region label (e.g. global, us-central1)",
+		})
+		return
+	}
+	if proj := strings.TrimSpace(ch.ProjectID); proj != "" && !isValidVertexProjectID(proj) {
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "vertex",
+			ChannelID: ch.ID,
+			KeyID:     "vertex-default",
+			Error:     "invalid project_id format",
+		})
+		return
+	}
+	if proxyURLChanged && (ch.ExpressAPIKey == RedactedSecret || ch.CredentialsJSON == RedactedSecret) {
+		writeJSON(w, http.StatusOK, upstreamTestResponse{
+			OK:        false,
+			Status:    "invalid",
+			Backend:   "vertex",
+			ChannelID: ch.ID,
+			KeyID:     "vertex-default",
+			Error:     "proxy_url changed; re-enter Vertex credentials to probe through a new proxy",
+		})
+		return
 	}
 	if strings.TrimSpace(ch.AuthType) == "" {
 		switch {
@@ -983,29 +1267,136 @@ func (h *Handler) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream channel not found"})
 }
 
+var errModelNotFound = errors.New("model not found")
+
+func normalizeModelBackends(backends []string) []string {
+	if len(backends) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(backends))
+	out := make([]string, 0, len(backends))
+	for _, b := range backends {
+		norm := strings.ToLower(strings.TrimSpace(b))
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (h *Handler) handleUpsertModel(w http.ResponseWriter, r *http.Request) {
-	var m config.ModelConfig
-	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&m); err != nil {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 128<<10))
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if strings.TrimSpace(m.ID) == "" {
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &rawFields); err != nil || rawFields == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body must be a JSON object"})
+		return
+	}
+	var m config.ModelConfig
+	if err := json.Unmarshal(rawBody, &m); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	m.ID = strings.TrimSpace(m.ID)
+	if m.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model id is required"})
 		return
 	}
-	if strings.TrimSpace(m.UpstreamModel) == "" {
-		m.UpstreamModel = m.ID
+	if m.DepositUSD != nil && (math.IsNaN(*m.DepositUSD) || math.IsInf(*m.DepositUSD, 0) || *m.DepositUSD < 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "deposit_usd must be a non-negative number"})
+		return
 	}
-	err := h.cfgMgr.Update(func(c *config.Config) error {
+	m.UpstreamModel = strings.TrimSpace(m.UpstreamModel)
+	m.Backends = normalizeModelBackends(m.Backends)
+
+	hasKey := func(k string) bool {
+		_, ok := rawFields[k]
+		return ok
+	}
+
+	err = h.cfgMgr.Update(func(c *config.Config) error {
 		for i := range c.Models {
 			if strings.EqualFold(c.Models[i].ID, m.ID) {
-				c.Models[i] = m
+				merged := c.Models[i]
+				if hasKey("upstream_model") {
+					if m.UpstreamModel != "" {
+						merged.UpstreamModel = m.UpstreamModel
+					} else {
+						merged.UpstreamModel = merged.ID
+					}
+				}
+				if hasKey("enabled") {
+					merged.Enabled = m.Enabled
+				}
+				if hasKey("backends") {
+					merged.Backends = m.Backends
+				}
+				if hasKey("deposit_usd") {
+					merged.DepositUSD = m.DepositUSD
+				}
+				if hasKey("supports_interactions") {
+					merged.SupportsInteractions = m.SupportsInteractions
+				}
+				if hasKey("supports_openai_compat") {
+					merged.SupportsOpenAICompat = m.SupportsOpenAICompat
+				}
+				if hasKey("pricing") {
+					merged.Pricing = m.Pricing
+				}
+				c.Models[i] = merged
 				return nil
 			}
+		}
+		if m.UpstreamModel == "" {
+			m.UpstreamModel = m.ID
 		}
 		c.Models = append(c.Models, m)
 		return nil
 	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": h.cfgMgr.Get().Models})
+}
+
+func (h *Handler) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model id is required"})
+		return
+	}
+	err := h.cfgMgr.Update(func(c *config.Config) error {
+		filtered := make([]config.ModelConfig, 0, len(c.Models))
+		found := false
+		for _, m := range c.Models {
+			if strings.EqualFold(m.ID, id) {
+				found = true
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		if !found {
+			return errModelNotFound
+		}
+		c.Models = filtered
+		return nil
+	})
+	if errors.Is(err, errModelNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -1057,6 +1448,36 @@ func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func isValidVertexLocation(loc string) bool {
+	s := strings.TrimSpace(loc)
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		isHyphen := c == '-'
+		if !isLower && !isDigit && !isHyphen {
+			return false
+		}
+		if (i == 0 || i == len(s)-1) && isHyphen {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidVertexProjectID(proj string) bool {
+	if len(proj) == 0 || len(proj) > 128 {
+		return false
+	}
+	if strings.Contains(proj, "..") || strings.ContainsAny(proj, "/\\?#@ \t\r\n") {
+		return false
+	}
+	return true
 }
 
 func randomHex(nBytes int) string {
